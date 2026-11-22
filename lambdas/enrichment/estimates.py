@@ -1,8 +1,8 @@
 """
 Analyst-estimate snapshot helpers — pure functions, no I/O.
 
-build_estimates_snapshot() condenses the FMP analyst-estimates and
-price-target-summary payloads (already fetched by enrichment) into a compact
+build_estimates_snapshot() condenses the FMP analyst-estimates rows and the
+parsed price targets (already fetched by enrichment) into a compact
 map that is stored daily so estimate REVISIONS can be measured later.
 
 eps_revision_pct() compares two snapshots by fiscal period end (not position),
@@ -43,7 +43,8 @@ def has_estimate_data(snapshot) -> bool:
 def build_estimates_snapshot(estimates, targets, fetched_at: str) -> dict:
     """
     estimates: list of future annual estimates, nearest first (fy1 = [0], fy2 = [1]).
-    targets:   FMP price-target-summary dict.
+    targets:   analyst.parse_price_targets() result: {target, count, window_days}
+               (newest target per firm inside the window).
     fetched_at: ISO UTC timestamp of the FMP fetch.
     """
     ests = estimates if isinstance(estimates, list) else []
@@ -54,17 +55,13 @@ def build_estimates_snapshot(estimates, targets, fetched_at: str) -> dict:
 
     fy1, fy2 = entry(0), entry(1)
 
-    # Target window mirrors enrich_with_fmp: quarter if truthy, else year.
-    if tg.get("lastQuarterAvgPriceTarget"):
-        avg, cnt, window = tg.get("lastQuarterAvgPriceTarget"), tg.get("lastQuarterCount"), "last_quarter"
-    elif tg.get("lastYearAvgPriceTarget"):
-        avg, cnt, window = tg.get("lastYearAvgPriceTarget"), tg.get("lastYearCount"), "last_year"
-    else:
-        avg, cnt, window = None, None, None
-    avg = _num(avg)
+    avg = _num(tg.get("target"))
+    cnt = _count(tg.get("count"))
+    days = _count(tg.get("window_days"))
     if avg is None:
         cnt, window = None, None
-
+    else:
+        window = f"{days}d" if days else None
     return {
         "fetched_at": fetched_at,
         "eps_fy1": _num(fy1.get("epsAvg")),
@@ -75,7 +72,7 @@ def build_estimates_snapshot(estimates, targets, fetched_at: str) -> dict:
         "eps_fy2_analysts": _count(fy2.get("numAnalystsEps")),
         "revenue_fy1": _num(fy1.get("revenueAvg")),
         "target_price_avg": avg,
-        "target_price_count": _count(cnt),
+        "target_price_count": cnt,
         "target_price_window": window,
     }
 
@@ -105,3 +102,30 @@ def eps_revision_pct(prev, curr) -> dict:
     except Exception:
         return {"fy1": None, "fy2": None}
     return out
+
+
+def revision_baseline(snapshots_by_date, today, days):
+    """
+    (date, snapshot) of the newest stored snapshot dated on or before today - days,
+    or None when there is none. snapshots_by_date: {"YYYY-MM-DD": snapshot}; today is
+    an ISO date string. Keys that are not ISO dates are ignored.
+    """
+    from datetime import date, timedelta
+    if not isinstance(snapshots_by_date, dict):
+        return None
+    try:
+        cutoff = (date.fromisoformat(str(today)[:10]) - timedelta(days=days)).isoformat()
+    except ValueError:
+        return None
+    ok = []
+    for d, snap in snapshots_by_date.items():
+        try:
+            date.fromisoformat(str(d)[:10])
+        except ValueError:
+            continue
+        if str(d)[:10] <= cutoff and isinstance(snap, dict):
+            ok.append(str(d)[:10])
+    if not ok:
+        return None
+    best = max(ok)
+    return best, snapshots_by_date[best]

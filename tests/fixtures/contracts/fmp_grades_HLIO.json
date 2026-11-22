@@ -1,0 +1,642 @@
+[
+  {
+    "symbol": "HLIO",
+    "date": "2026-11-09",
+    "gradingCompany": "JP Morgan",
+    "previousGrade": "Overweight",
+    "newGrade": "Overweight",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2026-11-09",
+    "gradingCompany": "Stifel",
+    "previousGrade": "Buy",
+    "newGrade": "Buy",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2026-11-06",
+    "gradingCompany": "Baird",
+    "previousGrade": "Outperform",
+    "newGrade": "Neutral",
+    "action": "downgrade"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2026-11-06",
+    "gradingCompany": "Keybanc",
+    "previousGrade": "Overweight",
+    "newGrade": "Overweight",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2026-08-12",
+    "gradingCompany": "Stifel",
+    "previousGrade": "Buy",
+    "newGrade": "Buy",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2026-08-12",
+    "gradingCompany": "JP Morgan",
+    "previousGrade": "Overweight",
+    "newGrade": "Overweight",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2026-07-20",
+    "gradingCompany": "Stifel",
+    "previousGrade": "Buy",
+    "newGrade": "Buy",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2026-07-13",
+    "gradingCompany": "Keybanc",
+    "previousGrade": "Overweight",
+    "newGrade": "Overweight",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2026-05-26",
+    "gradingCompany": "JP Morgan",
+    "previousGrade": "Overweight",
+    "newGrade": "Overweight",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2026-05-14",
+    "gradingCompany": "Stifel",
+    "previousGrade": "Buy",
+    "newGrade": "Buy",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2026-05-13",
+    "gradingCompany": "JP Morgan",
+    "previousGrade": "Overweight",
+    "newGrade": "Overweight",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2026-05-13",
+    "gradingCompany": "Baird",
+    "previousGrade": "Outperform",
+    "newGrade": "Outperform",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2026-05-12",
+    "gradingCompany": "Keybanc",
+    "previousGrade": "Overweight",
+    "newGrade": "Overweight",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2026-04-14",
+    "gradingCompany": "Stifel",
+    "previousGrade": "Buy",
+    "newGrade": "Buy",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2026-03-04",
+    "gradingCompany": "Stifel",
+    "previousGrade": "Buy",
+    "newGrade": "Buy",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2026-03-03",
+    "gradingCompany": "Keybanc",
+    "previousGrade": "Overweight",
+    "newGrade": "Overweight",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2026-01-26",
+    "gradingCompany": "Keybanc",
+    "previousGrade": "Overweight",
+    "newGrade": "Overweight",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2026-01-23",
+    "gradingCompany": "Stifel",
+    "previousGrade": "Buy",
+    "newGrade": "Buy",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2025-11-04",
+    "gradingCompany": "Keybanc",
+    "previousGrade": "Overweight",
+    "newGrade": "Overweight",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2025-09-05",
+    "gradingCompany": "Keybanc",
+    "previousGrade": "Overweight",
+    "newGrade": "Overweight",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2025-08-05",
+    "gradingCompany": "Keybanc",
+    "previousGrade": "Overweight",
+    "newGrade": "Overweight",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2025-07-21",
+    "gradingCompany": "Stifel",
+    "previousGrade": "Buy",
+    "newGrade": "Buy",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2025-06-26",
+    "gradingCompany": "Keybanc",
+    "previousGrade": "Sector Weight",
+    "newGrade": "Overweight",
+    "action": "upgrade"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2025-05-08",
+    "gradingCompany": "Baird",
+    "previousGrade": "Outperform",
+    "newGrade": "Outperform",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2025-05-08",
+    "gradingCompany": "Stifel",
+    "previousGrade": "Buy",
+    "newGrade": "Buy",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2025-04-14",
+    "gradingCompany": "Stifel",
+    "previousGrade": "Buy",
+    "newGrade": "Buy",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2025-02-26",
+    "gradingCompany": "Stifel",
+    "previousGrade": "Buy",
+    "newGrade": "Buy",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2025-01-24",
+    "gradingCompany": "Stifel",
+    "previousGrade": "Buy",
+    "newGrade": "Buy",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2024-10-16",
+    "gradingCompany": "Stifel",
+    "previousGrade": "Buy",
+    "newGrade": "Buy",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2024-07-09",
+    "gradingCompany": "Keybanc",
+    "previousGrade": "Overweight",
+    "newGrade": "Sector Weight",
+    "action": "downgrade"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2023-11-03",
+    "gradingCompany": "Keybanc",
+    "previousGrade": "Overweight",
+    "newGrade": "Overweight",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2023-08-08",
+    "gradingCompany": "Keybanc",
+    "previousGrade": "Overweight",
+    "newGrade": "Overweight",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2023-07-19",
+    "gradingCompany": "Stifel",
+    "previousGrade": "Buy",
+    "newGrade": "Buy",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2023-05-10",
+    "gradingCompany": "Baird",
+    "previousGrade": "Outperform",
+    "newGrade": "Outperform",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2023-03-31",
+    "gradingCompany": "CJS Securities",
+    "previousGrade": "Outperform",
+    "newGrade": "Outperform",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2023-03-01",
+    "gradingCompany": "Baird",
+    "previousGrade": "Outperform",
+    "newGrade": "Outperform",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2023-02-28",
+    "gradingCompany": "Keybanc",
+    "previousGrade": "Overweight",
+    "newGrade": "Overweight",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2023-01-20",
+    "gradingCompany": "Stifel",
+    "previousGrade": "Buy",
+    "newGrade": "Buy",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2022-10-11",
+    "gradingCompany": "Stifel",
+    "previousGrade": "Buy",
+    "newGrade": "Buy",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2022-09-16",
+    "gradingCompany": "Keybanc",
+    "previousGrade": "Overweight",
+    "newGrade": "Overweight",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2022-08-10",
+    "gradingCompany": "Barrington Research",
+    "previousGrade": "Outperform",
+    "newGrade": "Outperform",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2022-07-18",
+    "gradingCompany": "Stifel",
+    "previousGrade": "Buy",
+    "newGrade": "Buy",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2022-03-31",
+    "gradingCompany": "Barrington Research",
+    "previousGrade": "Outperform",
+    "newGrade": "Outperform",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2022-03-22",
+    "gradingCompany": "Stifel",
+    "previousGrade": "Hold",
+    "newGrade": "Buy",
+    "action": "upgrade"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2022-03-14",
+    "gradingCompany": "Keybanc",
+    "previousGrade": "Sector Weight",
+    "newGrade": "Overweight",
+    "action": "upgrade"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2022-01-14",
+    "gradingCompany": "Morgan Stanley",
+    "previousGrade": "Equal Weight",
+    "newGrade": "Equal Weight",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2021-11-10",
+    "gradingCompany": "Morgan Stanley",
+    "previousGrade": "Equal Weight",
+    "newGrade": "Equal Weight",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2021-08-12",
+    "gradingCompany": "Morgan Stanley",
+    "previousGrade": "Equal Weight",
+    "newGrade": "Equal Weight",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2021-06-16",
+    "gradingCompany": "Baird",
+    "previousGrade": "Outperform",
+    "newGrade": "Outperform",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2021-05-12",
+    "gradingCompany": "Morgan Stanley",
+    "previousGrade": "Equal Weight",
+    "newGrade": "Equal Weight",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2021-03-03",
+    "gradingCompany": "Morgan Stanley",
+    "previousGrade": "Equal Weight",
+    "newGrade": "Equal Weight",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2021-03-03",
+    "gradingCompany": "Baird",
+    "previousGrade": "Outperform",
+    "newGrade": "Outperform",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2020-11-12",
+    "gradingCompany": "Morgan Stanley",
+    "previousGrade": "Equal Weight",
+    "newGrade": "Equal Weight",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2020-11-03",
+    "gradingCompany": "Morgan Stanley",
+    "previousGrade": "Equal Weight",
+    "newGrade": "Equal Weight",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2020-10-13",
+    "gradingCompany": "Morgan Stanley",
+    "previousGrade": "Equal Weight",
+    "newGrade": "Equal Weight",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2020-10-12",
+    "gradingCompany": "Baird",
+    "previousGrade": "Neutral",
+    "newGrade": "Outperform",
+    "action": "upgrade"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2020-08-10",
+    "gradingCompany": "Truist Securities",
+    "previousGrade": "Hold",
+    "newGrade": "Hold",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2020-08-07",
+    "gradingCompany": "Morgan Stanley",
+    "previousGrade": "Equal Weight",
+    "newGrade": "Equal Weight",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2020-05-29",
+    "gradingCompany": "Morgan Stanley",
+    "previousGrade": "Underweight",
+    "newGrade": "Equal Weight",
+    "action": "upgrade"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2020-04-13",
+    "gradingCompany": "Baird",
+    "previousGrade": "Neutral",
+    "newGrade": "Neutral",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2020-03-17",
+    "gradingCompany": "Morgan Stanley",
+    "previousGrade": "Equal Weight",
+    "newGrade": "Equal Weight",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2020-02-27",
+    "gradingCompany": "SunTrust Robinson Humphrey",
+    "previousGrade": "Hold",
+    "newGrade": "Hold",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2020-02-25",
+    "gradingCompany": "Sidoti & Co.",
+    "previousGrade": "Neutral",
+    "newGrade": "Neutral",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2019-12-17",
+    "gradingCompany": "SunTrust Robinson Humphrey",
+    "previousGrade": "Hold",
+    "newGrade": "Hold",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2019-07-15",
+    "gradingCompany": "Stifel Nicolaus",
+    "previousGrade": "Hold",
+    "newGrade": "Hold",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2019-07-15",
+    "gradingCompany": "Stifel",
+    "previousGrade": "Hold",
+    "newGrade": "Hold",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2019-07-10",
+    "gradingCompany": "Morgan Stanley",
+    "previousGrade": "Equal Weight",
+    "newGrade": "Equal Weight",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2019-05-01",
+    "gradingCompany": "Baird",
+    "previousGrade": "Outperform",
+    "newGrade": "Neutral",
+    "action": "downgrade"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2019-04-16",
+    "gradingCompany": "Stifel Nicolaus",
+    "previousGrade": "Buy",
+    "newGrade": "Hold",
+    "action": "downgrade"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2019-03-12",
+    "gradingCompany": "KeyBanc",
+    "previousGrade": "Overweight",
+    "newGrade": "Equal Weight",
+    "action": "downgrade"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2018-09-20",
+    "gradingCompany": "Baird",
+    "previousGrade": "Neutral",
+    "newGrade": "Outperform",
+    "action": "upgrade"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2018-05-09",
+    "gradingCompany": "Stifel Nicolaus",
+    "previousGrade": "Buy",
+    "newGrade": "Buy",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2018-05-08",
+    "gradingCompany": "KeyBanc",
+    "previousGrade": "Overweight",
+    "newGrade": "Overweight",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2018-04-09",
+    "gradingCompany": "Baird",
+    "previousGrade": "Neutral",
+    "newGrade": "Neutral",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2018-03-23",
+    "gradingCompany": "Stifel Nicolaus",
+    "previousGrade": "Buy",
+    "newGrade": "Buy",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2018-02-23",
+    "gradingCompany": "William Blair",
+    "previousGrade": "Outperform",
+    "newGrade": "Outperform",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2018-02-05",
+    "gradingCompany": "KeyBanc",
+    "previousGrade": "Overweight",
+    "newGrade": "Overweight",
+    "action": "maintain"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2017-10-13",
+    "gradingCompany": "Baird",
+    "previousGrade": "Outperform",
+    "newGrade": "Neutral",
+    "action": "downgrade"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2014-10-13",
+    "gradingCompany": "Baird",
+    "previousGrade": "Outperform",
+    "newGrade": "Neutral",
+    "action": "downgrade"
+  },
+  {
+    "symbol": "HLIO",
+    "date": "2014-02-10",
+    "gradingCompany": "Baird",
+    "previousGrade": "Neutral",
+    "newGrade": "Outperform",
+    "action": "upgrade"
+  }
+]

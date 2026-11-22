@@ -15,11 +15,11 @@ Stage 2 — Local compute & pre-filter (in-memory, milliseconds):
   - ~69 → ~30-50 survivors
 
 Stage 3 — FMP enrichment (only for survivors):
-  - /stable/ratios-ttm → Normalized P/E, PEG, P/FCF, ICR (validated override)
-  - /stable/financial-growth → EPS growth, revenue growth
-  - /stable/analyst-estimates → Forward EPS → Forward P/E
-  - /stable/price-target-summary → Analyst target price consensus
-  - /stable/grades → Analyst recommendation (buy/hold/sell derived)
+  - /stable/ratios-ttm → per-share FCF and revenue, D/E, ICR, QR, margin (its P/E kept as pe_ratio_fmp only)
+  - /stable/financial-growth → FY growth (recorded beside the EDGAR TTM growth)
+  - /stable/analyst-estimates → NTM EPS → Forward P/E, EPS CAGR (thin rule: >= 2 analysts)
+  - /stable/price-target-news → newest target per firm in 90 days (own-company rows only)
+  - /stable/grades → newest grade per firm in 365 days → recommendation (1-5)
   - /stable/profile → Description, logo, website, sector, industry
   - 6 calls per survivor × ~30-50 stocks = ~180-300 FMP calls
   - At 300 req/min = ~1-2 minutes
@@ -45,6 +45,10 @@ import boto3
 import requests as http_requests
 
 from estimates import build_estimates_snapshot, has_estimate_data
+from analyst import parse_grades, parse_price_targets
+from valuation import (eps_ntm as compute_eps_ntm, est_lt_growth_cagr, est_lt_revenue_growth,
+                       forward_peg, recompute_valuation, split_rows, thin_fields)
+from market_time import new_york_date
 
 # AWS
 ssm_client = boto3.client("ssm")
@@ -172,10 +176,11 @@ def local_prefilter(stocks: list, prices: dict) -> tuple[list, list, dict, dict,
         if price:
             stock["price"] = price
 
-            # Calculate P/E locally: Price ÷ TTM EPS (from EDGAR)
+            # Calculate P/E locally: Price ÷ TTM EPS (from EDGAR). eps_ttm is stored so
+            # later steps re-price the same EPS basis the industry quartile uses.
             eps = stock.get("eps")
-            if eps and eps > 0:
-                stock["pe_ratio"] = round(price / eps, 2)
+            stock["eps_ttm"] = eps
+            stock["pe_ratio"] = round(price / eps, 2) if eps and eps > 0 else None
 
             # Pre-filter PEG (trailing) — ONLY used to gate which candidates get
             # FMP calls. Stored under a private key so it never becomes the
@@ -285,6 +290,7 @@ def local_prefilter(stocks: list, prices: dict) -> tuple[list, list, dict, dict,
                 if entry:
                     stock["_sic_industry"] = entry["industry"]
                     stock["_pe_industry_q1"] = industry_pe_quartiles.get(entry["industry"])
+                    stock["pe_industry_q1"] = stock["_pe_industry_q1"]
                     stock["_pe_threshold_source"] = pe_source_by_industry.get(entry["industry"])
                     stock["_industry_ps_median"] = industry_ps_median.get(entry["industry"])
     except Exception as e:
@@ -517,7 +523,7 @@ def fetch_fmp_profile(symbol: str, api_key: str) -> dict | None:
 def fetch_fmp_growth(symbol: str, api_key: str) -> dict:
     """
     Fetch annual financial growth. 1 API call.
-    Key fields: epsgrowth, revenueGrowth, fiveYNetIncomeGrowthPerShare
+    Key fields: date, epsgrowth, revenueGrowth
     """
     data = fmp_get("financial-growth", api_key, {"symbol": symbol, "period": "annual", "limit": "1"})
     if data and isinstance(data, list) and data[0]:
@@ -527,78 +533,43 @@ def fetch_fmp_growth(symbol: str, api_key: str) -> dict:
 
 def fetch_fmp_estimates(symbol: str, api_key: str) -> list:
     """
-    Fetch analyst EPS estimates. 1 API call.
-    Returns ALL future annual estimates sorted by date (nearest first).
-    Each entry has: epsAvg, epsHigh, epsLow, numAnalystsEps, date
-    Used for:
-      - Forward P/E (nearest year epsAvg)
-      - Forward LT Growth (3-year-out epsAvg vs current EPS → CAGR)
+    Fetch analyst annual estimates. 1 API call (limit=10 is honored by FMP).
+    Returns ALL rows ascending by fiscal year end, past and future. The caller
+    splits them by date: the newest past row is the growth base, future rows are
+    the estimates. Fields: date, epsAvg, numAnalystsEps, revenueAvg, numAnalystsRevenue.
     """
     data = fmp_get("analyst-estimates", api_key, {"symbol": symbol, "period": "annual", "limit": "10"})
     if data and isinstance(data, list):
-        today_str = str(date.today())
-        future = [e for e in sorted(data, key=lambda x: x.get("date", ""))
-                  if e.get("date", "") > today_str]
-        return future[:5]  # Cap at 5 future years
+        return sorted((e for e in data if isinstance(e, dict) and e.get("date")), key=lambda e: e["date"])
     return []
 
 
-def fetch_fmp_targets(symbol: str, api_key: str) -> dict:
+def fetch_fmp_targets(symbol: str, api_key: str, company_name: str, today: str) -> dict:
     """
-    Fetch analyst price target consensus. 1 API call.
-    Fields: lastQuarterAvgPriceTarget, lastQuarterCount,
-    lastYearAvgPriceTarget, lastYearCount
+    Fetch analyst price-target notes (/stable/price-target-news, limit=50, 1 call)
+    and reduce them to the newest target per firm in the last 90 days.
+    See analyst.parse_price_targets for the rows that are kept.
     """
-    data = fmp_get("price-target-summary", api_key, {"symbol": symbol})
-    if data and isinstance(data, list) and data[0]:
-        return data[0]
-    return {}
+    data = fmp_get("price-target-news", api_key, {"symbol": symbol, "limit": "50"})
+    return parse_price_targets(data if isinstance(data, list) else [], symbol, company_name, today)
 
 
-def fetch_fmp_grades(symbol: str, api_key: str) -> float:
+_UNMAPPED_SEEN = set()
+
+
+def fetch_fmp_grades(symbol: str, api_key: str, today: str) -> dict:
     """
-    Fetch analyst grades and compute recommendation score. 1 API call.
-
-    FMP /stable/grades returns individual analyst actions:
-    {gradingCompany, previousGrade, newGrade, action, date}
-
-    We map grades to a 1-5 numeric scale and average recent grades
-    to get a consensus score (1=Strong Buy ... 5=Strong Sell).
-    Our filter: score <= 3.0 (Hold or better).
+    Fetch analyst grades (/stable/grades, 1 call, full history) and reduce them to
+    the recommendation score (1=Strong Buy ... 5=Strong Sell), per-firm grades and
+    the last 90 days of grade changes. See analyst.parse_grades.
     """
-    data = fmp_get("grades", api_key, {"symbol": symbol, "limit": "20"})
-    if not data or not isinstance(data, list):
-        return None
-
-    # Grade mapping: various firm-specific terms → 1-5 scale
-    GRADE_MAP = {
-        # Strong Buy = 1
-        "strong buy": 1, "strong-buy": 1, "outperform": 1.5,
-        "overweight": 1.5, "top pick": 1,
-        # Buy = 2
-        "buy": 2, "positive": 2, "accumulate": 2, "sector outperform": 2,
-        "market outperform": 2, "add": 2,
-        # Hold = 3
-        "hold": 3, "neutral": 3, "equal-weight": 3, "equal weight": 3,
-        "market perform": 3, "sector perform": 3, "in-line": 3,
-        "sector weight": 3, "peer perform": 3, "market weight": 3,
-        # Sell = 4
-        "sell": 4, "underperform": 4, "underweight": 4, "reduce": 4,
-        "negative": 4, "sector underperform": 4, "market underperform": 4,
-        # Strong Sell = 5
-        "strong sell": 5,
-    }
-
-    scores = []
-    for grade in data:
-        new_grade = (grade.get("newGrade") or "").lower().strip()
-        mapped = GRADE_MAP.get(new_grade)
-        if mapped:
-            scores.append(mapped)
-
-    if scores:
-        return round(sum(scores) / len(scores), 2)
-    return None
+    data = fmp_get("grades", api_key, {"symbol": symbol})
+    result = parse_grades(data if isinstance(data, list) else [], today)
+    for grade in result["unmapped"]:
+        if grade not in _UNMAPPED_SEEN:
+            _UNMAPPED_SEEN.add(grade)
+            print(f"    WARN unmapped analyst grade {grade!r} ({symbol}); not scored")
+    return result
 
 
 def compute_industry_pe_thresholds(pe_by_sic: dict):
@@ -707,170 +678,112 @@ def compute_forward_peg(forward_pe, est_lt_growth):
     (e.g. RAMP). A forward P/E over forward growth is the textbook definition
     and gives comparable, sensible values.
     """
-    if forward_pe is None or forward_pe <= 0:
-        return None
-    if est_lt_growth is None or est_lt_growth <= 0:
-        return None
-    return round(forward_pe / (est_lt_growth * 100), 2)
+    return forward_peg(forward_pe, est_lt_growth)
+
+
+def _positive(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0
+
+
+def _number(v):
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
 
 def enrich_with_fmp(stock: dict, ratios: dict, growth: dict,
-                    estimates: dict, targets: dict, profile: dict,
-                    grades_score: float) -> dict:
+                    estimates: list, targets: dict, profile: dict,
+                    grades: dict, today: str = None) -> dict:
     """
-    Apply FMP data to a stock dict. Overrides/supplements EDGAR data
-    where FMP provides more accurate or additional information.
-    """
-    price = stock.get("price", 0)
+    Apply FMP data to a stock dict.
 
-    # --- P/E from FMP ratios (normalized, strips one-time items) ---
+    estimates: ALL analyst-estimates rows (past and future, see fetch_fmp_estimates).
+    targets:   analyst.parse_price_targets() result.
+    grades:    analyst.parse_grades() result.
+    today:     ET business date (YYYY-MM-DD); defaults to the current New York date.
+
+    Price basis: every price-dependent metric is computed here on `screen_price`
+    (FMP profile price, the same instant as market cap; Polygon close if the profile
+    has none) from stored per-share inputs, so Step 7 can re-price them on the
+    canonical bar close with the same formulas (valuation.recompute_valuation).
+    FMP's own ratios mix prices (HLIO: P/E at 42.14, P/FCF and P/S at 41.79), so
+    only the per-share inputs and balance-sheet ratios are taken from ratios-ttm.
+    """
+    today = today or new_york_date()
+    profile = profile or {}
+    grades = grades or {}
+    targets = targets or {}
+    symbol = stock.get("symbol", "")
+
+    # --- Price basis ---
+    if _positive(profile.get("price")):
+        screen_price, source = float(profile["price"]), "fmp_profile"
+    elif _positive(stock.get("price")):
+        screen_price, source = float(stock["price"]), "polygon"
+    else:
+        screen_price, source = None, None
+    stock["screen_price"] = screen_price
+    stock["screen_price_source"] = source
+
+    # --- Per-share inputs (stored so Step 7 can re-price) ---
+    eps = _number(stock.get("eps"))
+    stock["eps_ttm"] = eps                                  # EDGAR TTM EPS, same basis as the industry quartile
+    stock["fcf_per_share_fmp"] = _number(ratios.get("freeCashFlowPerShareTTM"))
+    stock["revenue_per_share_fmp"] = _number(ratios.get("revenuePerShareTTM"))
     pe_fmp = ratios.get("priceToEarningsRatioTTM")
-    if pe_fmp and pe_fmp > 0:
-        stock["pe_ratio"] = round(pe_fmp, 2)
+    stock["pe_ratio_fmp"] = round(pe_fmp, 2) if _positive(pe_fmp) else None   # display only
 
-    # NOTE: PEG is computed as a FORWARD PEG (forward_pe / forward growth) at the
-    # end of this function — see compute_forward_peg. We intentionally do NOT use
-    # FMP's TTM priceToEarningsGrowthRatioTTM (trailing) here.
-
-    # --- P/FCF from FMP ratios ---
-    pfcf_fmp = ratios.get("priceToFreeCashFlowRatioTTM")
-    if pfcf_fmp and pfcf_fmp > 0:
-        stock["price_to_fcf"] = round(pfcf_fmp, 2)
-
-    # --- D/E from FMP ratios ---
+    # --- Balance sheet / margin ratios from FMP ---
     de_fmp = ratios.get("debtToEquityRatioTTM")
     if de_fmp is not None:
         stock["debt_to_equity"] = round(de_fmp, 3)
-
-    # --- ICR from FMP ratios ---
     icr_fmp = ratios.get("interestCoverageRatioTTM")
     if icr_fmp is not None and icr_fmp != 0:
         stock["interest_coverage_ratio"] = round(icr_fmp, 2)
-
-    # --- Quick Ratio from FMP ratios ---
     qr_fmp = ratios.get("quickRatioTTM")
     if qr_fmp is not None:
         stock["quick_ratio"] = round(qr_fmp, 3)
-
-    # --- Operating Margin from FMP ratios ---
     om_fmp = ratios.get("operatingProfitMarginTTM")
     if om_fmp is not None:
         stock["operating_margin"] = round(om_fmp, 4)
 
-    # --- Forward P/E + LT Growth from analyst estimates ---
-    # estimates is now a list of future annual estimates (nearest first)
-    if estimates and isinstance(estimates, list):
-        # Forward P/E: use nearest year's EPS
-        nearest_eps = estimates[0].get("epsAvg") if estimates else None
-        if nearest_eps and nearest_eps > 0 and price:
-            stock["forward_pe"] = round(price / nearest_eps, 2)
+    # --- Analyst estimates (thin coverage -> None; see valuation.py) ---
+    past, future = split_rows(estimates, today)
+    ntm, ntm_basis = compute_eps_ntm(future, today)
+    stock["eps_ntm"], stock["eps_ntm_basis"] = ntm, ntm_basis
+    stock["est_lt_growth"] = est_lt_growth_cagr(past, future, today)
+    stock["est_lt_revenue_growth"] = est_lt_revenue_growth(future)
+    stock["analyst_count"] = int(future[0]["numAnalystsEps"]) if (
+        future and _number(future[0].get("numAnalystsEps")) is not None) else None
 
-        # Number of analysts covering the nearest-year EPS estimate.
-        na = estimates[0].get("numAnalystsEps") if estimates else None
-        if na is not None:
-            try:
-                stock["analyst_count"] = int(na)
-            except (TypeError, ValueError):
-                pass
+    # --- Analyst targets and grades ---
+    stock["analyst_target_price"] = targets.get("target")
+    stock["analyst_target_count"] = targets.get("count")
+    stock["analyst_targets"] = targets.get("targets") or []
+    stock["analyst_target_changes"] = targets.get("changes") or []
+    stock["analyst_recommendation"] = grades.get("recommendation")
+    stock["analyst_firm_count"] = grades.get("firm_count")
+    stock["analyst_grades"] = grades.get("grades") or []
+    stock["analyst_actions"] = grades.get("actions") or []
+    stock["grades_unmapped"] = grades.get("unmapped") or []
 
-        # Forward LT Growth: CAGR from current EPS to furthest available estimate (up to 3 years)
-        # Use the furthest year available (prefer 3rd, fall back to 2nd, then 1st)
-        # Get current EPS: from FMP ratios (netIncomePerShareTTM), EDGAR, or price/PE
-        current_eps = ratios.get("netIncomePerShareTTM") or stock.get("eps")
-        if not current_eps and price and stock.get("pe_ratio") and stock["pe_ratio"] > 0:
-            current_eps = price / stock["pe_ratio"]
+    # --- Price-dependent metrics on screen_price (same function Step 7 uses) ---
+    stock.update(recompute_valuation(stock, screen_price))
+    stock["estimate_thin"] = thin_fields(future, stock)
 
-        if current_eps and current_eps > 0:
-            # Pick the furthest future estimate (up to index 2 = year 3)
-            furthest_idx = min(2, len(estimates) - 1)  # 0-indexed: 0=yr1, 1=yr2, 2=yr3
-            furthest_eps = estimates[furthest_idx].get("epsAvg")
-            years_out = furthest_idx + 1
-
-            if furthest_eps and furthest_eps > 0 and years_out > 0:
-                try:
-                    forward_cagr = (furthest_eps / current_eps) ** (1 / years_out) - 1
-                    if isinstance(forward_cagr, complex):
-                        pass
-                    else:
-                        stock["est_lt_growth"] = round(forward_cagr, 4)
-                except (ValueError, ZeroDivisionError, OverflowError, TypeError):
-                    pass
-    elif isinstance(estimates, dict) and estimates:
-        # Backward compatibility: single dict format
-        forward_eps = estimates.get("epsAvg")
-        if forward_eps and forward_eps > 0 and price:
-            stock["forward_pe"] = round(price / forward_eps, 2)
-
-    # --- Forward LT Revenue Growth: CAGR from current revenue to furthest analyst estimate ---
-    if isinstance(estimates, list) and len(estimates) >= 1:
-        # Get current TTM revenue from FMP ratios or EDGAR
-        current_revenue = ratios.get("revenuePerShareTTM")
-        if current_revenue and stock.get("revenue_per_share"):
-            # ratios gives per-share, estimates gives total — use total
-            # Approximate total from per-share × shares (from market cap / price)
-            pass
-        # Better: use the total revenue directly. estimates[i]["revenueAvg"] is total revenue.
-        # We need current total revenue. Get from financial-growth or income statement.
-        # FMP ratios has revenuePerShareTTM; multiply by shares approximation.
-        # Simpler: compare estimate revenue to the nearest prior estimate or just use CAGR from year 1 to furthest.
-        # Most reliable: use year 0 (closest estimate) as proxy for current, compute CAGR to furthest.
-        # Actually, estimates are sorted newest-first. The first entry is the furthest year.
-        # Let's find the nearest and furthest estimates.
-        sorted_estimates = sorted(
-            [e for e in estimates if e.get("revenueAvg") and e.get("revenueAvg") > 0],
-            key=lambda e: e.get("date", ""),
-        )
-        if len(sorted_estimates) >= 2:
-            nearest = sorted_estimates[0]
-            furthest = sorted_estimates[-1]
-            nearest_rev = nearest.get("revenueAvg")
-            furthest_rev = furthest.get("revenueAvg")
-            try:
-                from datetime import datetime as _dt
-                nearest_date = _dt.strptime(nearest["date"][:10], "%Y-%m-%d")
-                furthest_date = _dt.strptime(furthest["date"][:10], "%Y-%m-%d")
-                years_between = (furthest_date - nearest_date).days / 365.25
-                if years_between >= 1 and nearest_rev > 0 and furthest_rev > 0:
-                    rev_cagr = (furthest_rev / nearest_rev) ** (1 / years_between) - 1
-                    if not isinstance(rev_cagr, complex):
-                        stock["est_lt_revenue_growth"] = round(rev_cagr, 4)
-            except (ValueError, TypeError, ZeroDivisionError, OverflowError):
-                pass
-
-    # --- EPS Growth from financial-growth ---
-    eps_g = growth.get("epsgrowth")
-    if eps_g is not None:
-        stock["eps_growth_yoy"] = round(eps_g, 4)
-
-    # --- Revenue Growth from financial-growth ---
-    rev_g = growth.get("revenueGrowth")
-    if rev_g is not None:
-        stock["revenue_growth_yoy"] = round(rev_g, 4)
-
-    # --- Long-term Growth estimate (fallback) ---
-    # Only use historical 5Y growth if forward analyst estimates didn't provide est_lt_growth.
-    # Forward estimates (computed above from analyst EPS forecasts) are preferred.
-    if stock.get("est_lt_growth") is None:
-        lt_g = growth.get("fiveYNetIncomeGrowthPerShare")
-        if lt_g is not None:
-            try:
-                cagr = (1 + lt_g) ** (1 / 5) - 1
-                if not isinstance(cagr, complex):
-                    stock["est_lt_growth"] = round(cagr, 4)
-            except (ValueError, ZeroDivisionError, TypeError):
-                pass
-
-    # --- Analyst Target Price ---
-    target_price = targets.get("lastQuarterAvgPriceTarget")
-    if not target_price:
-        target_price = targets.get("lastYearAvgPriceTarget")
-    if target_price and price and price > 0:
-        stock["analyst_target_price"] = round(target_price, 2)
-        stock["target_price_upside"] = round((target_price - price) / price, 4)
-
-    # --- Analyst Recommendation (from grades) ---
-    if grades_score is not None:
-        stock["analyst_recommendation"] = grades_score
+    # --- Growth: EDGAR TTM stays; FMP annual growth is recorded beside it ---
+    period = str(growth.get("date") or "")[:10] or None
+    for key, fy_key, basis_key, fy_val in (
+            ("eps_growth_yoy", "eps_growth_fy", "eps_growth_basis", _number(growth.get("epsgrowth"))),
+            ("revenue_growth_yoy", "revenue_growth_fy", "revenue_growth_basis", _number(growth.get("revenueGrowth")))):
+        stock[fy_key] = round(fy_val, 4) if fy_val is not None else None
+        if stock.get(key) is not None:
+            stock[basis_key] = "ttm_edgar"
+        elif fy_val is not None and period and 0 <= _age_days(period, today) <= 400:
+            stock[key] = round(fy_val, 4)
+            stock[basis_key] = f"fy:{period}"
+        else:
+            stock[key] = None
+            stock[basis_key] = None
+    stock["growth_fy_period"] = period
 
     # --- Profile data ---
     if profile:
@@ -892,28 +805,18 @@ def enrich_with_fmp(stock: dict, ratios: dict, growth: dict,
     # Implied share count = profile marketCap / profile price (same quote instant),
     # so Step 7 can recompute market_cap against the canonical bar price. Only when
     # both are positive: never divide by a different-instant (e.g. Polygon T-1) price.
-    p_mc = profile.get("marketCap") if profile else None
-    p_px = profile.get("price") if profile else None
-    if (isinstance(p_mc, (int, float)) and not isinstance(p_mc, bool) and p_mc > 0
-            and isinstance(p_px, (int, float)) and not isinstance(p_px, bool) and p_px > 0):
+    p_mc = profile.get("marketCap")
+    p_px = profile.get("price")
+    if _positive(p_mc) and _positive(p_px):
         stock["shares_implied"] = p_mc / p_px
+        print(f"    {symbol}: shares_implied from profile marketCap={p_mc} price={p_px} "
+              f"(polygon close={stock.get('price')})")
     else:
         stock["shares_implied"] = None
 
     # Daily estimate snapshot (no extra FMP calls: reuses data fetched above).
     stock["estimates"] = build_estimates_snapshot(
-        estimates, targets, datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
-
-    # Forward PEG: forward_pe / (est_lt_growth * 100). Both sides forward-looking.
-    # Set to None (blank) when forward P/E or forward growth aren't positive.
-    stock["peg_ratio"] = compute_forward_peg(
-        stock.get("forward_pe"), stock.get("est_lt_growth")
-    )
-
-    # Price/Sales from FMP ratios (TTM). Used for the revenue-acceleration flag.
-    ps_fmp = ratios.get("priceToSalesRatioTTM")
-    if ps_fmp is not None and ps_fmp > 0:
-        stock["price_to_sales"] = round(ps_fmp, 2)
+        future, targets, datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
 
     # Advisory flag (display-only): revenue accelerating + cheap on P/S vs peers.
     stock["revenue_accel_underpriced"] = is_revenue_accel_underpriced(
@@ -924,6 +827,14 @@ def enrich_with_fmp(stock: dict, ratios: dict, growth: dict,
     )
 
     return stock
+
+
+def _age_days(day: str, today: str) -> int:
+    """Days from `day` to `today`; -1 when `day` is not an ISO date (treated as unusable)."""
+    try:
+        return (date.fromisoformat(today) - date.fromisoformat(day)).days
+    except ValueError:
+        return -1
 
 
 # ==========================================
@@ -987,6 +898,7 @@ def handler(event, context):
     # FMP rate limit: 300 req/min. At 6 calls/stock, we can safely do ~40 stocks/min.
     # Pace at ~1s between stocks (6 calls + 1s pause ≈ 7s/stock).
     fmp_key = get_fmp_key()
+    business_date = new_york_date()
     fmp_enriched = 0
     print(f"  Stage 3: FMP enrichment for {len(candidates)} stocks...")
 
@@ -1019,11 +931,13 @@ def handler(event, context):
 
         growth = fetch_fmp_growth(symbol, fmp_key)
         estimates = fetch_fmp_estimates(symbol, fmp_key)
-        targets = fetch_fmp_targets(symbol, fmp_key)
-        grades_score = fetch_fmp_grades(symbol, fmp_key)
+        company_name = profile.get("companyName") or stock.get("company_name") or ""
+        targets = fetch_fmp_targets(symbol, fmp_key, company_name, business_date)
+        grades = fetch_fmp_grades(symbol, fmp_key, business_date)
 
         # Apply FMP data to stock
-        enrich_with_fmp(stock, ratios, growth, estimates, targets, profile, grades_score)
+        enrich_with_fmp(stock, ratios, growth, estimates, targets, profile, grades,
+                        today=business_date)
         fmp_enriched += 1
         _persist_enrichment_snapshot_to_latest(stock)
 

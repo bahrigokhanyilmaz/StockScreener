@@ -22,19 +22,18 @@ def _ests():
 @pytest.mark.unit
 def test_builder_full():
     s = est.build_estimates_snapshot(
-        _ests(), {"lastQuarterAvgPriceTarget": 60.0, "lastQuarterCount": 3}, FETCHED)
+        _ests(), {"target": 60.0, "count": 3, "window_days": 90}, FETCHED)
     assert s["fetched_at"] == FETCHED
     assert (s["eps_fy1"], s["eps_fy1_period_end"], s["eps_fy1_analysts"]) == (2.5, "2026-12-31", 4)
     assert (s["eps_fy2"], s["eps_fy2_period_end"], s["eps_fy2_analysts"]) == (3.0, "2027-12-31", 3)
     assert s["revenue_fy1"] == 1000.0
-    assert (s["target_price_avg"], s["target_price_count"], s["target_price_window"]) == (60.0, 3, "last_quarter")
+    assert (s["target_price_avg"], s["target_price_count"], s["target_price_window"]) == (60.0, 3, "90d")
 
 
 @pytest.mark.unit
-def test_builder_target_falls_back_to_year():
-    s = est.build_estimates_snapshot(
-        [], {"lastQuarterAvgPriceTarget": 0, "lastYearAvgPriceTarget": 55.5, "lastYearCount": 7}, FETCHED)
-    assert (s["target_price_avg"], s["target_price_count"], s["target_price_window"]) == (55.5, 7, "last_year")
+def test_builder_no_target_rows_leaves_target_none():
+    s = est.build_estimates_snapshot([], {"target": None, "count": 0, "window_days": 90}, FETCHED)
+    assert (s["target_price_avg"], s["target_price_count"], s["target_price_window"]) == (None, None, None)
 
 
 @pytest.mark.unit
@@ -91,6 +90,16 @@ def test_revision_undefined_cases_are_none(prev, curr):
 
 
 @pytest.mark.unit
+def test_revision_baseline_newest_snapshot_at_or_before_cutoff():
+    snaps = {"2026-11-20": {"x": 3}, "2026-11-13": {"x": 2}, "2026-11-12": {"x": 1}, "2026-10-01": {"x": 0}}
+    assert est.revision_baseline(snaps, "2026-11-20", 7) == ("2026-11-13", {"x": 2})
+    assert est.revision_baseline(snaps, "2026-11-20", 30) == ("2026-10-01", {"x": 0})
+    assert est.revision_baseline({"2026-11-19": {"x": 1}}, "2026-11-20", 7) is None
+    assert est.revision_baseline({}, "2026-11-20", 7) is None
+    assert est.revision_baseline(None, "2026-11-20", 7) is None
+
+
+@pytest.mark.unit
 def test_vendored_copies_identical():
     ref = open(os.path.join(LAMBDAS_DIR, "shared", "estimates.py"), "rb").read()
     for lam in ("enrichment", "score-calculator"):
@@ -109,8 +118,8 @@ enrichment = load_handler("enrichment")
 def _enrich(profile, estimates=None, targets=None, price=47.44):
     stock = {"symbol": "HLIO", "price": price, "market_cap": 1_640_280_868}
     enrichment.enrich_with_fmp(stock, {}, {}, estimates if estimates is not None else _ests(),
-                               targets or {"lastQuarterAvgPriceTarget": 60.0, "lastQuarterCount": 3},
-                               profile, None)
+                               targets or {"target": 60.0, "count": 3, "window_days": 90},
+                               profile, None, today="2026-11-09")
     return stock
 
 
@@ -184,10 +193,10 @@ def test_persist_snapshot_removes_shares_when_profile_returned_but_unusable(ddb)
 @pytest.mark.regression
 def test_persist_snapshot_failed_fetch_keeps_previous_values(ddb):
     """Transient FMP profile/estimates failure must not wipe yesterday's values."""
-    prev = est.build_estimates_snapshot(_ests(), {"lastQuarterAvgPriceTarget": 60.0},
+    prev = est.build_estimates_snapshot(_ests(), {"target": 60.0, "count": 3, "window_days": 90},
                                         "2026-11-08T22:05:00Z")
     _seed_latest(ddb, shares_implied=Decimal("34000000"), estimates=enrichment._to_ddb(prev))
-    stock = _enrich({}, estimates=[], targets={"x": 1})  # profile -> {}, estimates -> [], no targets
+    stock = _enrich({}, estimates=[], targets={"target": None, "count": 0, "window_days": 90})  # profile -> {}, estimates -> [], no targets
     assert stock["shares_implied"] is None and not est.has_estimate_data(stock["estimates"])
     enrichment._persist_enrichment_snapshot_to_latest(stock, profile_fetched=False)
     item = _latest(ddb)
@@ -246,7 +255,7 @@ def _scored(**kw):
         "fundamental_score": 80, "investability_score": 76, "pe_ratio": 12.0, "debt_to_equity": 0.4,
         "sentiment": {"sentiment_score": 0.1, "confidence": 0.5},
         "competition": {"competition_score": 2, "hhi_score": 2}, "risk_ledger": [],
-        "estimates": est.build_estimates_snapshot(_ests(), {"lastQuarterAvgPriceTarget": 60.0},
+        "estimates": est.build_estimates_snapshot(_ests(), {"target": 60.0, "count": 3, "window_days": 90},
                                                   "2026-11-09T22:05:00Z"),
         "shares_implied": 34_000_000.0,
     }
@@ -314,7 +323,7 @@ def test_grace_enriched_but_failed_stock_gets_recomputed_market_cap(sc7):
 @pytest.mark.regression
 def test_step7_carries_forward_shares_and_estimates_when_fetch_failed(sc7):
     """Step 7 put_item rewrites LATEST whole; a failed fetch must not drop stored values."""
-    prev = est.build_estimates_snapshot(_ests(), {"lastQuarterAvgPriceTarget": 60.0},
+    prev = est.build_estimates_snapshot(_ests(), {"target": 60.0, "count": 3, "window_days": 90},
                                         "2026-11-08T22:05:00Z")
     _seed_latest(sc7, shares_implied=Decimal("34000000"), estimates=enrichment._to_ddb(prev))
     stock = _scored(shares_implied=None,
