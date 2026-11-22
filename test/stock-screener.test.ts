@@ -117,3 +117,19 @@ test('DLQ alarm notifies the existing alerts topic', () => {
     AlarmActions: [{ Ref: topicId }],
   });
 });
+
+test('Step 3 duration alarm fires at 800 s and notifies the alerts topic', () => {
+  const topics = template.findResources('AWS::SNS::Topic');
+  const topicId = Object.keys(topics).find(
+    (k) => (topics[k] as any).Properties.TopicName === 'stock-screener-alerts',
+  )!;
+  template.hasResourceProperties('AWS::CloudWatch::Alarm', {
+    AlarmName: 'stock-screener-step3-duration',
+    MetricName: 'Duration',
+    Namespace: 'AWS/Lambda',
+    Statistic: 'Maximum',
+    Threshold: 800000,
+    ComparisonOperator: 'GreaterThanOrEqualToThreshold',
+    AlarmActions: [{ Ref: topicId }],
+  });
+});

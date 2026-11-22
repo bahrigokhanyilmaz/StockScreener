@@ -37,8 +37,10 @@ Environment Variables:
 
 import json
 import os
+import threading
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta, date
 
 import boto3
@@ -381,50 +383,148 @@ def _to_ddb(obj):
     return obj
 
 
-def _persist_enrichment_snapshot_to_latest(stock: dict, profile_fetched: bool = False):
-    """
-    Carry this run's estimate snapshot and implied share count to the stock's
-    LATEST item so Step 7 can use them even if the stock fails the full screen
-    (GRACE stocks bypass Steps 4-6). Conditional on LATEST existing, so only
-    tracked stocks are touched. Failures only warn: the previous snapshot stays
-    (visibly stale via estimates_as_of).
+# Enrichment-derived fields written to a tracked stock's LATEST item (candidates and the
+# N1 tracked refresh). `estimates` and `shares_implied` have their own no-wipe rules below.
+ENRICHED_LATEST_FIELDS = (
+    "eps_ttm", "pe_ratio", "pe_ratio_fmp", "eps_ntm", "eps_ntm_basis", "forward_pe",
+    "est_lt_growth", "est_lt_revenue_growth", "estimate_thin", "analyst_count",
+    "analyst_recommendation", "analyst_firm_count", "analyst_grades", "analyst_actions",
+    "grades_unmapped", "analyst_target_price", "analyst_target_count", "analyst_targets",
+    "analyst_target_changes", "target_price_upside", "screen_price", "screen_price_source",
+    "fcf_per_share_fmp", "revenue_per_share_fmp", "price_to_fcf", "price_to_sales",
+    "peg_ratio", "eps_growth_fy", "revenue_growth_fy", "growth_fy_period",
+    "eps_growth_basis", "revenue_growth_basis", "pe_industry_q1",
+    "estimates", "shares_implied",
+)
 
-    A failed or empty FMP fetch never erases a previously stored value: an
-    all-empty snapshot is not written, and shares_implied is removed only when
-    the profile was actually returned (profile_fetched) but unusable.
+
+def _persist_enrichment_snapshot_to_latest(stock: dict, profile_fetched: bool = False,
+                                           complete: bool = False):
+    """
+    Write this run's enrichment-derived fields (ENRICHED_LATEST_FIELDS) to the stock's
+    LATEST item so Step 7 and the dashboard never read last week's analyst or estimate
+    data (GRACE stocks bypass Steps 4-6; tracked non-candidates bypass Steps 3-6).
+    Conditional on LATEST existing, so only tracked stocks are touched. Failures only
+    warn: the previous values stay (visibly stale via estimates_as_of).
+    No-wipe rules: a field whose value is None is removed only when `complete` (every
+    FMP call for this stock succeeded), so a failed fetch never erases a stored value
+    while a genuinely absent value (thin coverage, no targets) clears a stale one. An
+    all-empty estimate snapshot is never written; shares_implied is removed only when
+    the profile was returned (profile_fetched) but unusable.
     """
     symbol = stock.get("symbol", "")
     table_name = os.environ.get("DATA_TABLE_NAME", "")
     if not symbol or not table_name:
         return
-    sets, vals, remove = [], {}, ""
-    if has_estimate_data(stock.get("estimates")):
-        sets.append("estimates = :e")
-        vals[":e"] = _to_ddb(stock["estimates"])
-    if stock.get("shares_implied") is not None:
-        sets.append("shares_implied = :s")
-        vals[":s"] = _to_ddb(stock["shares_implied"])
-    elif profile_fetched:
-        remove = "REMOVE shares_implied"
-    if not sets and not remove:
+    names, vals, sets, removes = {}, {}, [], []
+    for i, field in enumerate(ENRICHED_LATEST_FIELDS):
+        if field not in stock:
+            continue
+        value = stock[field]
+        if field == "estimates":
+            if not has_estimate_data(value):
+                continue
+        elif field == "shares_implied":
+            if value is None and not profile_fetched:
+                continue
+        elif value is None and not complete:
+            continue
+        names[f"#f{i}"] = field
+        if value is None:
+            removes.append(f"#f{i}")
+        else:
+            sets.append(f"#f{i} = :v{i}")
+            vals[f":v{i}"] = _to_ddb(value)
+    if not sets and not removes:
         return
+    expr = " ".join(x for x in (("SET " + ", ".join(sets)) if sets else "",
+                                ("REMOVE " + ", ".join(removes)) if removes else "") if x)
     try:
         boto3.resource("dynamodb").Table(table_name).update_item(
             Key={"PK": f"STOCK#{symbol}", "SK": "LATEST"},
-            UpdateExpression=" ".join(
-                x for x in ("SET " + ", ".join(sets) if sets else "", remove) if x),
+            UpdateExpression=expr,
             ConditionExpression="attribute_exists(PK)",
+            ExpressionAttributeNames=names,
             **({"ExpressionAttributeValues": vals} if vals else {}),
         )
     except Exception as e:
         code = getattr(e, "response", {}).get("Error", {}).get("Code", "")
         if code != "ConditionalCheckFailedException":  # untracked stock: expected, silent
-            print(f"    {symbol}: WARN could not persist estimate snapshot ({type(e).__name__})")
+            print(f"    {symbol}: WARN could not persist enrichment fields ({type(e).__name__})")
+
+
+def load_tracked_symbols(table) -> list:
+    """ACTIVE and GRACE tracked stocks (GSI tracking-status-index, LATEST rows) as seed
+    dicts for the FMP refresh. EDGAR inputs come from what LATEST stored (eps_ttm and
+    the trailing growth rates); a missing one stays None and is reported as missing."""
+    from boto3.dynamodb.conditions import Key
+
+    def num(v):
+        return float(v) if v is not None else None
+    out = []
+    for status in ("ACTIVE", "GRACE"):
+        kwargs = {"IndexName": "tracking-status-index",
+                  "KeyConditionExpression": Key("tracking_status").eq(status)}
+        while True:
+            resp = table.query(**kwargs)
+            for item in resp.get("Items", []):
+                if item.get("SK") != "LATEST" or not item.get("symbol"):
+                    continue
+                out.append({
+                    "symbol": item["symbol"],
+                    "company_name": item.get("company_name", ""),
+                    "sic_industry": item.get("sic_industry", ""),
+                    "eps": num(item.get("eps_ttm")),
+                    "eps_growth_yoy": num(item.get("eps_growth_yoy")),
+                    "revenue_growth_yoy": num(item.get("revenue_growth_yoy")),
+                    "tracking_status": status,
+                })
+            if not resp.get("LastEvaluatedKey"):
+                break
+            kwargs["ExclusiveStartKey"] = resp["LastEvaluatedKey"]
+    return out
 
 
 # ==========================================
 # STAGE 3: FMP enrichment (only candidates)
 # ==========================================
+
+FMP_RATE_PER_SECOND = 4          # 240/min, below the 300/min this code was written against
+FMP_WORKERS = 6
+CANDIDATE_BUDGET_S = 800         # no new candidate stock is started after this many seconds
+TRACKED_BUDGET_S = 700           # no new tracked-refresh stock is started after this many seconds
+MARKET_CAP_FLOOR = 150_000_000
+
+
+class RateLimiter:
+    """Token bucket with strictly spaced slots: at most `rate` acquisitions per second
+    across all threads. clock/sleep are injectable so tests run in virtual time."""
+
+    def __init__(self, rate: float, clock=time.monotonic, sleep=time.sleep):
+        self._interval = 1.0 / rate
+        self._clock, self._sleep = clock, sleep
+        self._lock = threading.Lock()
+        self._next = 0.0
+
+    def acquire(self):
+        with self._lock:
+            now = self._clock()
+            slot = max(now, self._next)
+            self._next = slot + self._interval
+        if slot > now:
+            self._sleep(slot - now)
+
+
+_RATE_LIMITER = RateLimiter(FMP_RATE_PER_SECOND)
+_now = time.monotonic             # elapsed-time clock for the budgets (patched in tests)
+_CALL_LOCK = threading.Lock()
+_FMP_CALLS = 0                    # real HTTP attempts, read by run_fmp_enrichment
+_TL = threading.local()           # per-worker count of fmp_get calls that ended in None
+
+
+def _note_failure():
+    _TL.failed = getattr(_TL, "failed", 0) + 1
+
 
 def fmp_get(path: str, api_key: str, params: dict = None, max_retries: int = 3):
     """
@@ -445,7 +545,11 @@ def fmp_get(path: str, api_key: str, params: dict = None, max_retries: int = 3):
             query_parts.append(f"{k}={v}")
     url += "?" + "&".join(query_parts)
 
+    global _FMP_CALLS
     for attempt in range(max_retries):
+        _RATE_LIMITER.acquire()
+        with _CALL_LOCK:
+            _FMP_CALLS += 1
         req = urllib.request.Request(url, headers={"User-Agent": "StockScreener/2.0"})
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
@@ -467,6 +571,7 @@ def fmp_get(path: str, api_key: str, params: dict = None, max_retries: int = 3):
                 continue
             # Client error (4xx other than 404/429) — don't retry
             print(f"    FMP {path} error: HTTP {e.code}")
+            _note_failure()
             return None
         except (urllib.error.URLError, TimeoutError, OSError) as e:
             # Network timeout or connection failure — retry with backoff
@@ -476,10 +581,12 @@ def fmp_get(path: str, api_key: str, params: dict = None, max_retries: int = 3):
             continue
         except Exception as e:
             print(f"    FMP {path} unexpected error: {e}")
+            _note_failure()
             return None
 
     # All retries exhausted
     print(f"    FMP {path}: FAILED after {max_retries} retries")
+    _note_failure()
     return None
 
 
@@ -570,6 +677,91 @@ def fetch_fmp_grades(symbol: str, api_key: str, today: str) -> dict:
             _UNMAPPED_SEEN.add(grade)
             print(f"    WARN unmapped analyst grade {grade!r} ({symbol}); not scored")
     return result
+
+
+def _fetch_fmp_bundle(stock: dict, api_key: str, business_date: str, tracked: bool,
+                      start: float, budget: float) -> dict:
+    """Worker: all FMP calls for one stock, profile first. No shared state is written
+    here; the main thread applies the result in input order."""
+    if _now() - start >= budget:
+        return {"status": "deferred"}
+    _TL.failed = 0
+    symbol = stock.get("symbol", "")
+    profile = fetch_fmp_profile(symbol, api_key)
+    # profile == {} : FMP does not know the symbol (OTC / historical ghost)
+    # profile is None: transient API failure, continue without a profile
+    if profile == {}:
+        return {"status": "not_found"}
+    profile_ok = profile is not None
+    profile = profile or {}
+    if profile_ok and not tracked and (profile.get("marketCap", 0) or 0) < MARKET_CAP_FLOOR:
+        return {"status": "small_cap", "market_cap": profile.get("marketCap", 0) or 0}
+    ratios = fetch_fmp_ratios(symbol, api_key)
+    growth = fetch_fmp_growth(symbol, api_key)
+    estimates = fetch_fmp_estimates(symbol, api_key)
+    company_name = profile.get("companyName") or stock.get("company_name") or ""
+    targets = fetch_fmp_targets(symbol, api_key, company_name, business_date)
+    grades = fetch_fmp_grades(symbol, api_key, business_date)
+    return {"status": "ok", "ratios": ratios, "growth": growth, "estimates": estimates,
+            "targets": targets, "profile": profile, "grades": grades,
+            "profile_fetched": profile_ok, "complete": _TL.failed == 0}
+
+
+def run_fmp_enrichment(candidates: list, tracked: list, api_key: str, business_date: str) -> dict:
+    """
+    Stage 3: FMP enrichment of the pre-filter candidates, then the N1 refresh of tracked
+    stocks that are not candidates. FMP_WORKERS threads share one rate limiter. Tasks are
+    queued candidates first, so the tracked refresh only uses the time candidates leave.
+    Returns {"enriched", "tracked_refreshed", "deferred", "fmp_calls"}; deferred stocks
+    were not started because their budget ran out (they are marked `_fmp_deferred`).
+    """
+    global _FMP_CALLS
+    with _CALL_LOCK:
+        calls_before = _FMP_CALLS
+    start = _now()
+    jobs = [(s, False, CANDIDATE_BUDGET_S) for s in candidates] + \
+           [(s, True, TRACKED_BUDGET_S) for s in tracked]
+    enriched = tracked_refreshed = 0
+    deferred = []
+    with ThreadPoolExecutor(max_workers=FMP_WORKERS) as pool:
+        futures = [(stock, is_tracked, pool.submit(_fetch_fmp_bundle, stock, api_key, business_date,
+                                                   is_tracked, start, budget))
+                   for stock, is_tracked, budget in jobs]
+        for i, (stock, is_tracked, fut) in enumerate(futures):
+            symbol = stock.get("symbol", "")
+            res = fut.result()
+            status = res["status"]
+            if status == "deferred":
+                stock["_fmp_deferred"] = True
+                deferred.append(symbol)
+            elif status == "not_found":
+                print(f"    {symbol}: not found in FMP (OTC/historical?), skipping")
+                stock["_fmp_excluded"] = True
+            elif status == "small_cap":
+                print(f"    {symbol}: market cap ${res['market_cap']/1e6:.0f}M < $150M floor, skipping")
+                stock["_fmp_excluded"] = True
+            else:
+                if not res["profile_fetched"]:
+                    print(f"    {symbol}: FMP profile call failed (transient), proceeding without")
+                enrich_with_fmp(stock, res["ratios"], res["growth"], res["estimates"],
+                                res["targets"], res["profile"], res["grades"], today=business_date)
+                if not res["complete"]:
+                    print(f"    {symbol}: WARN some FMP calls failed; stored values kept for the missing fields")
+                _persist_enrichment_snapshot_to_latest(
+                    stock, profile_fetched=res["profile_fetched"], complete=res["complete"])
+                if is_tracked:
+                    tracked_refreshed += 1
+                else:
+                    enriched += 1
+            if (i + 1) % 25 == 0:
+                print(f"    [{i+1}/{len(futures)}] enriched {enriched}, tracked {tracked_refreshed}, "
+                      f"deferred {len(deferred)}")
+    if deferred:
+        print(f"  WARN FMP budget reached: {len(deferred)} stocks deferred to the next run: {deferred}")
+    with _CALL_LOCK:
+        calls = _FMP_CALLS - calls_before
+    return {"enriched": enriched, "tracked_refreshed": tracked_refreshed,
+            "deferred": deferred, "fmp_calls": calls}
 
 
 def compute_industry_pe_thresholds(pe_by_sic: dict):
@@ -894,64 +1086,31 @@ def handler(event, context):
     candidates, all_enriched, industry_pe_quartiles, industry_pe_q1, pe_source_by_industry = local_prefilter(passing, all_prices)
     print(f"  Pre-filter: {len(candidates)} candidates for FMP (from {len(passing)})")
 
-    # STAGE 3: FMP enrichment for candidates (6 calls per stock)
-    # FMP rate limit: 300 req/min. At 6 calls/stock, we can safely do ~40 stocks/min.
-    # Pace at ~1s between stocks (6 calls + 1s pause ≈ 7s/stock).
+    # STAGE 3: FMP enrichment (parallel, rate limited) + N1 tracked-stock refresh
     fmp_key = get_fmp_key()
     business_date = new_york_date()
-    fmp_enriched = 0
-    print(f"  Stage 3: FMP enrichment for {len(candidates)} stocks...")
-
-    for i, stock in enumerate(candidates):
-        symbol = stock.get("symbol", "")
-
-        # Fetch all FMP data for this stock
-        ratios = fetch_fmp_ratios(symbol, fmp_key)
-        profile = fetch_fmp_profile(symbol, fmp_key)
-
-        # Distinguish: profile={} means stock doesn't exist in FMP (GOOGN-type ghost)
-        #              profile=None means transient API failure (proceed without profile)
-        #              profile={...} means success
-        if profile == {}:
-            # Stock genuinely doesn't exist on major exchanges — exclude entirely
-            print(f"    {symbol}: not found in FMP (OTC/historical?), skipping")
-            stock["_fmp_excluded"] = True
-            continue
-        elif profile is None:
-            # Transient failure — proceed with enrichment using whatever data we got
-            print(f"    {symbol}: FMP profile call failed (transient), proceeding without")
-            profile = {}
-        else:
-            # Profile exists — enforce market cap floor ($300M minimum)
-            mcap = profile.get("marketCap", 0) or 0
-            if mcap < 150_000_000:
-                print(f"    {symbol}: market cap ${mcap/1e6:.0f}M < $150M floor, skipping")
-                stock["_fmp_excluded"] = True
-                continue
-
-        growth = fetch_fmp_growth(symbol, fmp_key)
-        estimates = fetch_fmp_estimates(symbol, fmp_key)
-        company_name = profile.get("companyName") or stock.get("company_name") or ""
-        targets = fetch_fmp_targets(symbol, fmp_key, company_name, business_date)
-        grades = fetch_fmp_grades(symbol, fmp_key, business_date)
-
-        # Apply FMP data to stock
-        enrich_with_fmp(stock, ratios, growth, estimates, targets, profile, grades,
-                        today=business_date)
-        fmp_enriched += 1
-        _persist_enrichment_snapshot_to_latest(stock)
-
-        if (i + 1) % 10 == 0:
-            print(f"    [{i+1}/{len(candidates)}] enriched {fmp_enriched}")
-
-        # Pacing: 6 calls per stock at 300/min = 50 stocks/min max.
-        # Add 1s between stocks for safety margin.
-        if i < len(candidates) - 1:
-            time.sleep(1)
-
-    # Output: return ALL stocks EXCEPT those excluded by FMP (not on major exchanges)
-    # Remove excluded stocks from candidates (not found in FMP, or below market cap)
-    final_candidates = [s for s in candidates if not s.get("_fmp_excluded")]
+    candidate_symbols = {s.get("symbol") for s in candidates}
+    tracked = []
+    table_name = os.environ.get("DATA_TABLE_NAME", "")
+    if table_name:
+        try:
+            by_symbol = {s.get("symbol"): s for s in all_enriched}
+            for seed in load_tracked_symbols(boto3.resource("dynamodb").Table(table_name)):
+                sym = seed["symbol"]
+                if sym in candidate_symbols:
+                    continue
+                stock = by_symbol.get(sym) or seed       # pre-screen passer keeps its EDGAR inputs
+                if all_prices.get(sym):
+                    stock["price"] = all_prices[sym]
+                tracked.append(stock)
+        except Exception as e:
+            print(f"  WARN could not load tracked stocks for the FMP refresh: {e}")
+    print(f"  Stage 3: FMP enrichment for {len(candidates)} candidates + {len(tracked)} tracked stocks...")
+    fmp = run_fmp_enrichment(candidates, tracked, fmp_key, business_date)
+    fmp_enriched = fmp["enriched"]
+    # Output: ALL candidates except those excluded by FMP (not found / below the market cap
+    # floor) or deferred by the time budget (un-enriched stocks would fail Step 4 as Missing Data)
+    final_candidates = [s for s in candidates if not s.get("_fmp_excluded") and not s.get("_fmp_deferred")]
     end_time = datetime.now(timezone.utc)
     duration = (end_time - start_time).total_seconds()
 
@@ -1003,12 +1162,14 @@ def handler(event, context):
             "pe_available": pe_count,
             "peg_available": peg_count,
             "trading_date": trading_date,
-            "fmp_calls": fmp_enriched * 6,
+            "tracked_refreshed": fmp["tracked_refreshed"],
+            "fmp_calls": fmp["fmp_calls"],
+            "fmp_deferred": fmp["deferred"],
             "industries_with_pe_quartile": len(industry_pe_quartiles),
             "duration_seconds": duration,
             "timestamp": end_time.isoformat(),
         },
     }
 
-    print(f"Done in {duration:.1f}s. FMP calls: {fmp_enriched * 6}")
+    print(f"Done in {duration:.1f}s. FMP calls: {fmp['fmp_calls']}")
     return write_pipeline_output(result, step_name="step3_enriched")

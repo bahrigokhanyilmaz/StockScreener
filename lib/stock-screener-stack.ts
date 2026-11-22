@@ -544,6 +544,17 @@ export class StockScreenerStack extends cdk.Stack {
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
     }).addAlarmAction(new cloudwatchActions.SnsAction(alertTopic));
 
+    // Step 3 makes ~2,700 rate-limited FMP calls (~680 s worst case, 900 s Lambda timeout).
+    // Alert at 800 s so a slow FMP is seen before the timeout kills the run.
+    new cloudwatch.Alarm(this, 'Step3DurationAlarm', {
+      alarmName: 'stock-screener-step3-duration',
+      alarmDescription: 'Step 3 (price enrichment) ran 800 s or longer; the Lambda timeout is 900 s',
+      metric: priceEnrichment.metricDuration({ period: cdk.Duration.minutes(5), statistic: 'Maximum' }),
+      threshold: 800000,
+      evaluationPeriods: 1,
+      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    }).addAlarmAction(new cloudwatchActions.SnsAction(alertTopic));
     new scheduler.CfnSchedule(this, 'DailySchedule', {
       name: 'stock-screener-daily-trigger',
       description: 'Triggers the pipeline weekdays at 5 PM America/New_York (DST-aware), after the 4 PM close',

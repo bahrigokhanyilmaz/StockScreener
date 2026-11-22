@@ -101,6 +101,8 @@ Total: ~12-15 minutes per run.
   - `/stable/grades` → individual analyst Buy/Hold/Sell grades → recommendation score (1-5)
   - `/stable/profile` → company description, logo, website, sector, industry
   - 6 API calls per stock with retry logic (3 retries, exponential backoff)
+  - Runtime (gap 13): profile is called first (a stock FMP does not know, or under $150M market cap, costs 1 call, else 6). 6 worker threads share one 4 requests/second limiter (`RateLimiter`); measured sequential latency 0.42 s/call, so 350 candidates + 100 tracked stocks are about 2,700 calls, ~680 s. Budgets: candidates stop starting at 800 s, tracked refresh at 700 s; stocks not started are listed in metadata `fmp_deferred` and left out of Step 4 input. Alarm `stock-screener-step3-duration` at 800 s (Lambda timeout 900 s)
+  - Tracked refresh (N1): ACTIVE/GRACE stocks that are not candidates are FMP-refreshed after the candidates and their enrichment fields (`ENRICHED_LATEST_FIELDS`) are written to LATEST. A failed FMP call never erases a stored value; a genuinely absent value (thin coverage, no targets) clears a stale one. Tested in `tests/test_enrichment_runtime.py` (virtual clock, no real waiting)
   - Output: ~25-30 stocks with complete enriched data
 - **Reasoning:** The price-dependent filter runs BEFORE FMP calls to minimize expensive API usage. 500 stocks × 6 FMP calls = 3,000 calls (too many). 30 stocks × 6 = 180 calls (fine). The local P/E/PEG/P/FCF computation using free Polygon+EDGAR data eliminates 94% of stocks at zero API cost.
 
