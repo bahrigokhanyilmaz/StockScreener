@@ -129,3 +129,73 @@ def revision_baseline(snapshots_by_date, today, days):
         return None
     best = max(ok)
     return best, snapshots_by_date[best]
+
+
+REVISION_CUT_PCT = -5.0
+MIN_REVISION_ANALYSTS = 2
+
+
+def _analysts_at(snapshot, period_end):
+    for k in ("fy1", "fy2"):
+        if snapshot.get(f"eps_{k}_period_end") == period_end:
+            return _count(snapshot.get(f"eps_{k}_analysts"))
+    return None
+
+
+def _revision(base, curr, key):
+    """FY revision percent, None unless >= 2 analysts stand behind both snapshots for that period."""
+    if not base:
+        return None
+    period = curr.get(f"eps_{key}_period_end")
+    pct = eps_revision_pct(base, curr)[key]
+    if pct is None:
+        return None
+    for snap in (base, curr):
+        n = _analysts_at(snap, period)
+        if n is None or n < MIN_REVISION_ANALYSTS:
+            return None
+    return pct
+
+
+def compute_eps_revision(snapshots_by_date, current, today, prior=None):
+    """
+    EPS revisions of `current` vs the 7-day and 30-day baselines (newest stored
+    snapshot dated on or before today-7 / today-30), matched by fiscal period end.
+    Returns {fy1_7d, fy2_7d, fy1_30d, fy2_30d, base_7d_date, base_30d_date, new_cut}
+    or None when no baseline exists. new_cut: fy1_7d <= -5 and the prior run's
+    fy1_7d (prior = previous stored eps_revision) was absent or above -5.
+    """
+    if not isinstance(current, dict):
+        return None
+    b7 = revision_baseline(snapshots_by_date, today, 7)
+    b30 = revision_baseline(snapshots_by_date, today, 30)
+    if b7 is None and b30 is None:
+        return None
+    out = {"base_7d_date": b7[0] if b7 else None, "base_30d_date": b30[0] if b30 else None}
+    for label, base in (("7d", b7), ("30d", b30)):
+        for key in ("fy1", "fy2"):
+            out[f"{key}_{label}"] = _revision(base[1] if base else None, current, key)
+    prior_7d = _num(prior.get("fy1_7d")) if isinstance(prior, dict) else None
+    out["new_cut"] = bool(out["fy1_7d"] is not None and out["fy1_7d"] <= REVISION_CUT_PCT
+                          and (prior_7d is None or prior_7d > REVISION_CUT_PCT))
+    return out
+
+
+def eps_revision_adjustment(revision):
+    """
+    (adjustment, detail) in [-5, +2] from FY1 revisions. r = the lower of the 7d and
+    30d revision: r <= -3 gives max(-5, r/2); otherwise a 30d revision >= +5 gives
+    min(+2, rev_30d/5); otherwise 0. No revision data gives 0.
+    """
+    if not isinstance(revision, dict):
+        return 0.0, None
+    r7, r30 = _num(revision.get("fy1_7d")), _num(revision.get("fy1_30d"))
+    known = [r for r in (r7, r30) if r is not None]
+    if not known:
+        return 0.0, None
+    low = min(known)
+    if low <= -3:
+        return round(max(-5.0, low / 2), 2), {"fy1_7d": r7, "fy1_30d": r30, "rule": "cut"}
+    if r30 is not None and r30 >= 5:
+        return round(min(2.0, r30 / 5), 2), {"fy1_7d": r7, "fy1_30d": r30, "rule": "raise"}
+    return 0.0, {"fy1_7d": r7, "fy1_30d": r30, "rule": "none"}

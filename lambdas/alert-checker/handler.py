@@ -14,6 +14,9 @@ Alert types:
 - investability_warning: passes filters but low investability (sentiment dragging)
 - new_passing: stock passes the screen for the first time
 - dropped_off: stock that was ACTIVE no longer passes
+- analyst_downgrade: an analyst downgrade first seen today (high when 2+ downgrades first seen within 7 days)
+- target_cut: an analyst price-target cut of 10% or more first seen today
+- eps_revision_cut: FY1 EPS consensus cut 5% or more over 7 days, newly crossed today
 
 Also manages tracking lifecycle:
 - New passing stocks → status = ACTIVE
@@ -322,6 +325,61 @@ def check_risk_flag_alerts(stocks: list) -> list:
     return alerts
 
 
+TARGET_CUT_PCT = -10.0
+DOWNGRADE_HIGH_WINDOW_DAYS = 7
+
+
+def check_analyst_alerts(stocks: list, today: str) -> list:
+    """
+    Analyst downgrades, price-target cuts and EPS-consensus cuts.
+    Score-calculator stamps `first_seen` on each event the first run it appears, so an
+    event alerts once (the run where first_seen == today) and never repeats. Events
+    without a first_seen are ignored.
+    """
+    alerts = []
+    cutoff = (datetime.strptime(today, "%Y-%m-%d") - timedelta(days=DOWNGRADE_HIGH_WINDOW_DAYS)).strftime("%Y-%m-%d")
+    for stock in stocks:
+        symbol = stock.get("symbol")
+        name = stock.get("company_name", "")
+        downgrades = [a for a in stock.get("analyst_actions") or []
+                      if isinstance(a, dict) and str(a.get("action", "")).lower() == "downgrade"]
+        recent = [a for a in downgrades if (a.get("first_seen") or "") >= cutoff]
+        severity = "high" if len(recent) >= 2 else "medium"
+        for a in downgrades:
+            if a.get("first_seen") != today:
+                continue
+            alerts.append({
+                "type": "analyst_downgrade", "severity": severity, "symbol": symbol, "company_name": name,
+                "message": f"ANALYST: {symbol} downgraded by {a.get('firm')} "
+                           f"({a.get('from')} -> {a.get('to')}, {a.get('date')})",
+                "data": {"firm": a.get("firm"), "from": a.get("from"), "to": a.get("to"),
+                         "date": a.get("date"), "downgrades_last_7d": len(recent)},
+            })
+        for c in stock.get("analyst_target_changes") or []:
+            if not isinstance(c, dict) or c.get("first_seen") != today:
+                continue
+            pct = c.get("pct")
+            if not isinstance(pct, (int, float)) or pct > TARGET_CUT_PCT:
+                continue
+            alerts.append({
+                "type": "target_cut", "severity": "medium", "symbol": symbol, "company_name": name,
+                "message": f"TARGET CUT: {symbol} {c.get('firm')} {c.get('from_target')} -> "
+                           f"{c.get('to_target')} ({pct:+.1f}%, {c.get('date')})",
+                "data": {"firm": c.get("firm"), "from_target": c.get("from_target"),
+                         "to_target": c.get("to_target"), "pct": pct, "date": c.get("date")},
+            })
+        rev = stock.get("eps_revision")
+        if isinstance(rev, dict) and rev.get("new_cut"):
+            fy1 = rev.get("fy1_7d")
+            alerts.append({
+                "type": "eps_revision_cut", "severity": "medium", "symbol": symbol, "company_name": name,
+                "message": f"EPS REVISION: {symbol} FY1 EPS consensus {fy1:+.1f}% over 7 days "
+                           f"(vs {rev.get('base_7d_date')})",
+                "data": {"fy1_7d": fy1, "base_7d_date": rev.get("base_7d_date")},
+            })
+    return alerts
+
+
 def check_low_investability_alerts(stocks: list) -> list:
     """Alert when a passing stock has low investability (sentiment drag)."""
     alerts = []
@@ -506,6 +564,7 @@ def handler(event, context):
     all_alerts.extend(tracking_alerts)
     all_alerts.extend(check_sentiment_alerts(scored_stocks, sentiment_threshold))
     all_alerts.extend(check_risk_flag_alerts(scored_stocks))
+    all_alerts.extend(check_analyst_alerts(scored_stocks, today))
     all_alerts.extend(check_low_investability_alerts(scored_stocks))
 
     print(f"  Total alerts: {len(all_alerts)}")

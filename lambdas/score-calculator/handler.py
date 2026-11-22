@@ -38,7 +38,9 @@ import boto3
 from et_date import eastern_date, eastern_today, days_tracked
 
 # Real New York market-clock helpers: decide whether a daily bar is final.
-from estimates import build_estimates_snapshot, has_estimate_data
+from analyst import action_key, score_analyst_events, target_change_key
+from estimates import build_estimates_snapshot, compute_eps_revision, eps_revision_adjustment, has_estimate_data
+from valuation import recheck_hard_filters, recompute_valuation
 from market_time import (
     SKIP_SETTLED_AFTER, is_bar_final, latest_final_session_date,
     new_york_date, new_york_dt, parse_utc_iso,
@@ -316,6 +318,135 @@ def backfill_price_history(scored_stocks: list, today: str, now_utc=None):
     return {sym: c for sym, (_, c) in canonical.items()}
 
 
+CALC_VERSION = 2
+
+# Step 3 enrichment fields stored on LATEST. A stock that bypassed Steps 2-4, or whose FMP
+# calls failed today, keeps these from LATEST (LATEST is rewritten whole every run).
+# `estimates` and `shares_implied` have their own carry rules in _carry_forward_enrichment.
+CARRIED_LATEST_FIELDS = (
+    "eps_ttm", "pe_ratio", "pe_ratio_fmp", "eps_ntm", "eps_ntm_basis", "forward_pe",
+    "est_lt_growth", "est_lt_revenue_growth", "estimate_thin", "analyst_count",
+    "analyst_recommendation", "analyst_firm_count", "analyst_grades", "analyst_actions",
+    "grades_unmapped", "analyst_target_price", "analyst_target_count", "analyst_targets",
+    "analyst_target_changes", "target_price_upside", "screen_price", "screen_price_source",
+    "fcf_per_share_fmp", "revenue_per_share_fmp", "price_to_fcf", "price_to_sales",
+    "peg_ratio", "eps_growth_fy", "revenue_growth_fy", "growth_fy_period",
+    "eps_growth_basis", "revenue_growth_basis", "pe_industry_q1",
+    "estimates", "shares_implied",
+)
+_VALUATION_INPUTS = ("eps_ttm", "eps_ntm", "fcf_per_share_fmp", "revenue_per_share_fmp")
+
+
+def recompute_valuation_fields(stock: dict) -> None:
+    """
+    Re-price the stored valuation inputs on the canonical price (newest final bar close,
+    set by backfill_price_history) so P/E, forward P/E, PEG, P/FCF, P/S and target upside
+    share one price, then re-check the price-dependent hard filters. A stock that now
+    fails one is no longer passing (Step 7 writes it as GRACE) and `valuation_failed`
+    names the filters.
+    No canonical price, or a legacy item with none of the Step 3 inputs: left unchanged
+    (no valuation_price, so the integrity audit shows it is not on the new basis).
+    """
+    price = stock.get("price")
+    if not _is_num(price) or price <= 0:
+        return
+    if not any(_is_num(stock.get(k)) for k in _VALUATION_INPUTS):
+        return
+    stock.update(recompute_valuation(stock, price))
+    stock["valuation_price"] = price
+    stock["valuation_as_of"] = stock.get("price_as_of")
+    failed = recheck_hard_filters(stock, stock.get("pe_industry_q1"))
+    stock["valuation_failed"] = failed
+    if failed and stock.get("passes_screen"):
+        stock["passes_screen"] = False
+        print(f"    {stock.get('symbol')}: fails {failed} at canonical price {price} -> GRACE")
+
+
+def stamp_first_seen(table, stocks: list, today: str) -> None:
+    """
+    Stamp `first_seen` on analyst actions and target changes by comparing with what the
+    previous run recorded in LATEST.analyst_seen ({event key: first_seen date}). New events
+    get today; known events keep their date. When the previous LATEST has no analyst_seen
+    at all (first run of this logic), events get their own event date, so the rollout does
+    not alert on everything inside the 90-day window. Step 3 rewrites analyst_actions on
+    LATEST without first_seen, which is why the stamps live in their own attribute.
+    Sets stock["analyst_seen"] to the keys present now.
+    """
+    for stock in stocks:
+        symbol = stock.get("symbol", "")
+        if not symbol:
+            continue
+        try:
+            prev = table.get_item(Key={"PK": f"STOCK#{symbol}", "SK": "LATEST"},
+                                  ProjectionExpression="analyst_seen").get("Item", {})
+        except Exception as e:
+            print(f"    Warning: Could not read analyst_seen for {symbol}: {type(e).__name__}")
+            continue
+        seen = prev.get("analyst_seen")
+        baseline = seen is None
+        seen = seen or {}
+        current = {}
+        for events, keyfn in ((stock.get("analyst_actions"), action_key),
+                              (stock.get("analyst_target_changes"), target_change_key)):
+            for ev in events if isinstance(events, list) else []:
+                if not isinstance(ev, dict):
+                    continue
+                key = keyfn(ev)
+                first = seen.get(key) or (ev.get("date") if baseline else today)
+                ev["first_seen"] = first
+                current[key] = first
+        stock["analyst_seen"] = current
+
+
+def load_estimate_history(table, symbol: str, today: str, days: int = 35) -> dict:
+    """{date: estimates snapshot} from SCORE# items of the last `days` days, before today."""
+    from boto3.dynamodb.conditions import Key
+    from datetime import date, timedelta
+    start = (date.fromisoformat(today) - timedelta(days=days)).isoformat()
+    try:
+        resp = table.query(
+            KeyConditionExpression=Key("PK").eq(f"STOCK#{symbol}")
+            & Key("SK").between(f"SCORE#{start}", f"SCORE#{today}"),
+            ProjectionExpression="SK, estimates",
+        )
+    except Exception as e:
+        print(f"    Warning: Could not read estimate history for {symbol}: {type(e).__name__}")
+        return {}
+    out = {}
+    for item in resp.get("Items", []):
+        d = item["SK"].replace("SCORE#", "")
+        if d < today and item.get("estimates"):
+            out[d] = _from_decimal(item["estimates"])
+    return out
+
+
+def attach_eps_revision(table, stocks: list, today: str) -> None:
+    """
+    Set stock["eps_revision"] from today's estimate snapshot against the stored 7- and
+    30-day baselines. Only a snapshot fetched today (New York date) counts; a carried-over
+    one would repeat yesterday's number as if it were new.
+    """
+    for stock in stocks:
+        symbol = stock.get("symbol", "")
+        snap = stock.get("estimates")
+        stock.pop("eps_revision", None)
+        if not symbol or not has_estimate_data(snap):
+            continue
+        fetched = parse_utc_iso(snap.get("fetched_at"))
+        if not fetched or new_york_date(fetched) != today:
+            continue
+        try:
+            prior = table.get_item(Key={"PK": f"STOCK#{symbol}", "SK": "LATEST"},
+                                   ProjectionExpression="eps_revision").get("Item", {}).get("eps_revision")
+        except Exception as e:
+            print(f"    Warning: Could not read prior eps_revision for {symbol}: {type(e).__name__}")
+            prior = None
+        rev = compute_eps_revision(load_estimate_history(table, symbol, today), snap, today,
+                                   _from_decimal(prior))
+        if rev is not None:
+            stock["eps_revision"] = rev
+
+
 # Risk flag penalties — severe issues get hard score reductions
 RISK_FLAG_PENALTIES = {
     "SEC_investigation": -30,
@@ -483,7 +614,8 @@ def calculate_investability_score(stock: dict, existing_ledger: list, today: str
     Calculate the final Investability Score for a single stock.
 
     Formula: (0.6 × fundamental) + (0.25 × sentiment_normalized) + (0.15 × competition_normalized)
-             + risk_penalties + guidance_penalty (<= 0, see guidance_penalty.py) + rev_accel_bonus
+             + risk_penalties + guidance_penalty (<= 0, see guidance_penalty.py)
+             + analyst_adjustment [-8, +3] + eps_revision_adjustment [-5, +2] + rev_accel_bonus
 
     All components on 0-100 scale:
     - Fundamental: 0 = barely passed, 100 = crushed every filter
@@ -534,7 +666,11 @@ def calculate_investability_score(stock: dict, existing_ledger: list, today: str
 
     guidance_adjustment, guidance_detail = guidance_penalty(stock.get("guidance_signal"), today)
 
-    final_score = max(0.0, min(100.0, base_score + total_penalty + guidance_adjustment + rev_accel_bonus))
+    analyst_adjustment, analyst_detail = score_analyst_events(
+        stock.get("analyst_actions"), stock.get("analyst_target_changes"), today)
+    revision_adjustment, revision_detail = eps_revision_adjustment(stock.get("eps_revision"))
+    final_score = max(0.0, min(100.0, base_score + total_penalty + guidance_adjustment
+                               + analyst_adjustment + revision_adjustment + rev_accel_bonus))
 
     return {
         **stock,
@@ -554,6 +690,10 @@ def calculate_investability_score(stock: dict, existing_ledger: list, today: str
             "total_penalty": total_penalty,
             "guidance_penalty": guidance_adjustment,
             "guidance_detail": guidance_detail,
+            "analyst_adjustment": analyst_adjustment,
+            "analyst_detail": analyst_detail,
+            "eps_revision_adjustment": revision_adjustment,
+            "eps_revision_detail": revision_detail,
             "rev_accel_bonus": rev_accel_bonus,
             "base_score_before_penalty": round(base_score, 1),
         },
@@ -825,6 +965,34 @@ def persist_to_dynamodb(scored_stocks: list, today: str):
                 "analyst_recommendation": stock.get("analyst_recommendation"),
                 "target_price_upside": stock.get("target_price_upside"),
                 "analyst_target_price": stock.get("analyst_target_price"),
+                "eps_ttm": stock.get("eps_ttm"),
+                "eps_ntm": stock.get("eps_ntm"),
+                "eps_ntm_basis": stock.get("eps_ntm_basis"),
+                "pe_ratio_fmp": stock.get("pe_ratio_fmp"),
+                "pe_industry_q1": stock.get("pe_industry_q1"),
+                "screen_price": stock.get("screen_price"),
+                "screen_price_source": stock.get("screen_price_source"),
+                "valuation_price": stock.get("valuation_price"),
+                "valuation_as_of": stock.get("valuation_as_of"),
+                "valuation_failed": stock.get("valuation_failed"),
+                "fcf_per_share_fmp": stock.get("fcf_per_share_fmp"),
+                "revenue_per_share_fmp": stock.get("revenue_per_share_fmp"),
+                "eps_growth_fy": stock.get("eps_growth_fy"),
+                "revenue_growth_fy": stock.get("revenue_growth_fy"),
+                "growth_fy_period": stock.get("growth_fy_period"),
+                "eps_growth_basis": stock.get("eps_growth_basis"),
+                "revenue_growth_basis": stock.get("revenue_growth_basis"),
+                "estimate_thin": stock.get("estimate_thin"),
+                "analyst_firm_count": stock.get("analyst_firm_count"),
+                "analyst_grades": stock.get("analyst_grades"),
+                "analyst_actions": stock.get("analyst_actions"),
+                "grades_unmapped": stock.get("grades_unmapped"),
+                "analyst_target_count": stock.get("analyst_target_count"),
+                "analyst_targets": stock.get("analyst_targets"),
+                "analyst_target_changes": stock.get("analyst_target_changes"),
+                "analyst_seen": stock.get("analyst_seen"),
+                "eps_revision": stock.get("eps_revision"),
+                "calc_version": CALC_VERSION,
                 "institutional_transactions": stock.get("institutional_transactions"),
                 "interest_coverage_ratio": stock.get("interest_coverage_ratio"),
                 "sic_industry": stock.get("sic_industry", ""),
@@ -859,6 +1027,14 @@ def persist_to_dynamodb(scored_stocks: list, today: str):
                 "estimates": snapshot,
                 "estimates_as_of": estimates_as_of,
                 "pe_ratio": stock.get("pe_ratio"),
+                "forward_pe": stock.get("forward_pe"),
+                "analyst_recommendation": stock.get("analyst_recommendation"),
+                "analyst_target_price": stock.get("analyst_target_price"),
+                "target_price_upside": stock.get("target_price_upside"),
+                "analyst_actions": stock.get("analyst_actions"),
+                "analyst_target_changes": stock.get("analyst_target_changes"),
+                "eps_revision": stock.get("eps_revision"),
+                "valuation_price": stock.get("valuation_price"),
                 "debt_to_equity": stock.get("debt_to_equity"),
                 "risk_flags": stock.get("sentiment", {}).get("risk_flags", []),
                 "last_updated": now_iso,
@@ -1062,6 +1238,16 @@ def compute_portfolio_signals(scored_stocks: list, today: str):
     print(f"  Portfolio signals updated")
 
 
+# Everything a bypassing stock needs from LATEST. Step 7 rewrites LATEST whole, so any
+# field missing here would be erased for stocks that skipped Steps 2-4.
+BACKFILL_PROJECTION = ", ".join(dict.fromkeys((
+    "fundamental_score", "pe_ratio", "peg_ratio", "price_to_fcf", "debt_to_equity", "quick_ratio",
+    "operating_margin", "revenue_growth_yoy", "eps_growth_yoy", "est_lt_growth",
+    "est_lt_revenue_growth", "forward_pe", "interest_coverage_ratio", "analyst_recommendation",
+    "target_price_upside", "analyst_target_price", "market_cap", "company_description", "logo",
+    "weburl", "sector", "industry", *CARRIED_LATEST_FIELDS)))
+
+
 def backfill_from_latest(stocks: list):
     """
     For tracked stocks that bypassed Steps 2-4 (came directly from news→sentiment),
@@ -1077,14 +1263,7 @@ def backfill_from_latest(stocks: list):
                 try:
                     resp = _table.get_item(
                         Key={"PK": f"STOCK#{symbol}", "SK": "LATEST"},
-                        ProjectionExpression="fundamental_score, pe_ratio, peg_ratio, price_to_fcf, "
-                                            "debt_to_equity, quick_ratio, operating_margin, "
-                                            "revenue_growth_yoy, eps_growth_yoy, est_lt_growth, "
-                                            "est_lt_revenue_growth, "
-                                            "forward_pe, interest_coverage_ratio, analyst_recommendation, "
-                                            "target_price_upside, analyst_target_price, market_cap, "
-                                            "company_description, logo, weburl, sector, industry, "
-                                            "estimates, shares_implied",
+                        ProjectionExpression=BACKFILL_PROJECTION,
                     )
                     existing = resp.get("Item", {})
                     if existing:
@@ -1102,31 +1281,31 @@ def backfill_from_latest(stocks: list):
 
 def _carry_forward_enrichment(table, stocks: list):
     """
-    LATEST is rewritten whole each run, so a stock whose FMP profile/estimates
-    fetch failed today (no shares_implied / empty snapshot) would lose the values
-    stored yesterday. Carry them forward instead; estimates_as_of keeps showing
-    the snapshot's real age.
+    LATEST is rewritten whole each run, so a stock whose FMP calls failed today (no
+    shares_implied, empty snapshot, no analyst or estimate fields) would lose the values
+    stored yesterday. Carry them forward instead. Step 3 clears a stored field only when
+    every FMP call for the stock succeeded, so a field that is still on LATEST was last
+    seen valid; estimates_as_of keeps showing the snapshot's real age.
     """
     for stock in stocks:
         symbol = stock.get("symbol", "")
-        if not symbol or (stock.get("shares_implied") is not None
-                          and has_estimate_data(stock.get("estimates"))):
+        if not symbol:
             continue
         try:
             prev = table.get_item(
                 Key={"PK": f"STOCK#{symbol}", "SK": "LATEST"},
-                ProjectionExpression="shares_implied, estimates",
+                ProjectionExpression=", ".join(CARRIED_LATEST_FIELDS),
             ).get("Item", {})
         except Exception as e:
             print(f"    Warning: Could not carry forward {symbol}: {type(e).__name__}")
             continue
-        if stock.get("shares_implied") is None and prev.get("shares_implied") is not None:
-            stock["shares_implied"] = float(prev["shares_implied"])
-        prev_est = _from_decimal(prev.get("estimates"))
-        if not has_estimate_data(stock.get("estimates")) and has_estimate_data(prev_est):
-            stock["estimates"] = prev_est
-
-
+        prev = _from_decimal(prev)
+        for key in CARRIED_LATEST_FIELDS:
+            if key == "estimates":
+                if not has_estimate_data(stock.get("estimates")) and has_estimate_data(prev.get("estimates")):
+                    stock["estimates"] = prev["estimates"]
+            elif stock.get(key) is None and prev.get(key) is not None:
+                stock[key] = prev[key]
 def _carry_forward_guidance(table, stocks: list, today: str):
     """
     LATEST is rewritten whole each run, so a guidance_signal extracted on earnings
@@ -1185,24 +1364,9 @@ def handler(event, context):
     # Load existing risk flag ledgers from DynamoDB (for lifecycle management)
     existing_ledgers = load_existing_risk_ledgers([s.get("symbol", "") for s in stocks])
 
-    # Calculate scores (passing existing ledger for each stock)
-    scored = []
-    for stock in stocks:
-        symbol = stock.get("symbol", "")
-        existing_ledger = existing_ledgers.get(symbol, [])
-        scored_stock = calculate_investability_score(stock, existing_ledger, today)
-        scored.append(scored_stock)
-
-    scored.sort(key=lambda s: s["investability_score"], reverse=True)
-
-    # Categorize
-    highly_investable = [s for s in scored if s["investability_score"] >= 70]
-    moderately_investable = [s for s in scored if 40 <= s["investability_score"] < 70]
-    low_investability = [s for s in scored if s["investability_score"] < 40]
-
     # Fetch company descriptions (FMP profile — only for stocks missing description)
     # Enrichment step should have set this, but fallback if not
-    missing_desc = [s for s in scored if not s.get("company_description")]
+    missing_desc = [s for s in stocks if not s.get("company_description")]
     if missing_desc:
         print(f"Fetching company descriptions from FMP for {len(missing_desc)} stocks...")
         for i, stock in enumerate(missing_desc):
@@ -1217,17 +1381,32 @@ def handler(event, context):
                     time.sleep(1)
     else:
         print("All stocks have descriptions from enrichment step")
-
     # Enrich with SEC SIC industry labels (for industry comparison matching)
-    enrich_with_sic_industry(scored)
-
-    # Backfill 30-day price history from FMP (for trend detection)
-    backfill_price_history(scored, today)
-
+    enrich_with_sic_industry(stocks)
+    # Backfill 30-day price history from FMP (for trend detection). This sets the
+    # canonical price, so everything price-dependent is computed after it.
+    backfill_price_history(stocks, today)
+    # Re-price valuation on the canonical price and re-check the price-dependent hard filters
+    for stock in stocks:
+        recompute_valuation_fields(stock)
+    if os.environ.get("DATA_TABLE_NAME"):
+        _table = dynamodb.Table(os.environ["DATA_TABLE_NAME"])
+        stamp_first_seen(_table, stocks, today)
+        attach_eps_revision(_table, stocks, today)
+    # Calculate scores (single call site: passes_screen and valuation fields are final here)
+    scored = []
+    for stock in stocks:
+        symbol = stock.get("symbol", "")
+        existing_ledger = existing_ledgers.get(symbol, [])
+        scored.append(calculate_investability_score(stock, existing_ledger, today))
+    scored.sort(key=lambda s: s["investability_score"], reverse=True)
+    # Categorize
+    highly_investable = [s for s in scored if s["investability_score"] >= 70]
+    moderately_investable = [s for s in scored if 40 <= s["investability_score"] < 70]
+    low_investability = [s for s in scored if s["investability_score"] < 40]
     # Advisory price-vs-news divergence flag (reads the bars just stored)
     if os.environ.get("DATA_TABLE_NAME"):
         attach_news_price_divergence(scored, dynamodb.Table(os.environ["DATA_TABLE_NAME"]))
-
     # Persist to DynamoDB
     persist_to_dynamodb(scored, today)
 

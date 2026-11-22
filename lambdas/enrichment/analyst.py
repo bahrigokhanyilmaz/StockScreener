@@ -10,6 +10,8 @@ newest target inside a 90-day window, plus per-firm change events. A row is kept
 only when it is about this company (the feed attaches other companies' notes to a
 ticker, e.g. a "Galaxy Digital (GLXY)" note under HLIO).
 
+score_analyst_events(): score adjustment from the last 30 days of downgrades,
+upgrades and large target changes (linear decay to 0 at 30 days).
 Missing data is None / 0 firms, never a stale or invented value.
 
 This is the copy of record. It is vendored byte-identical into
@@ -189,3 +191,72 @@ def parse_price_targets(rows, symbol, company_name, today, window_days=90) -> di
     out["count"] = len(prices)
     out["target"] = round(sum(prices) / len(prices), 2) if prices else None
     return out
+
+
+EVENT_WINDOW_DAYS = 30
+DOWNGRADE_PTS, UPGRADE_PTS = -2.0, 1.0
+TARGET_CUT_PTS, TARGET_RAISE_PTS = -1.5, 0.5
+DOWNGRADE_CAP, UPGRADE_CAP = -6.0, 3.0
+TARGET_CUT_CAP, TARGET_RAISE_CAP = -3.0, 1.0
+ADJUSTMENT_MIN, ADJUSTMENT_MAX = -8.0, 3.0
+
+
+def action_key(a) -> str:
+    return f"act|{a.get('firm')}|{a.get('date')}|{a.get('to')}"
+
+
+def target_change_key(c) -> str:
+    return f"tgt|{c.get('firm')}|{c.get('date')}|{c.get('to_target')}"
+
+
+def _decay(event_date, today):
+    d, t = _day(event_date), _day(today)
+    if d is None or t is None:
+        return None
+    age = (t - d).days
+    if age < 0 or age > EVENT_WINDOW_DAYS:
+        return None
+    return max(0.0, 1 - age / EVENT_WINDOW_DAYS)
+
+
+def score_analyst_events(actions, changes, today):
+    """
+    (adjustment, detail) from analyst events dated in the last 30 days.
+    Each downgrade -2.0, upgrade +1.0, target cut (pct <= -10) -1.5, target raise
+    (pct >= +10) +0.5, each times max(0, 1 - age/30). Downgrades are capped at -6,
+    upgrades at +3, cuts at -3, raises at +1; the total is clamped to [-8, +3].
+    """
+    down = up = cut = raise_ = 0.0
+    events = []
+    for a in actions if isinstance(actions, list) else []:
+        if not isinstance(a, dict):
+            continue
+        d = _decay(a.get("date"), today)
+        kind = str(a.get("action") or "").lower()
+        if d is None or kind not in ("downgrade", "upgrade"):
+            continue
+        pts = (DOWNGRADE_PTS if kind == "downgrade" else UPGRADE_PTS) * d
+        if kind == "downgrade":
+            down += pts
+        else:
+            up += pts
+        events.append({"type": kind, "firm": a.get("firm"), "date": a.get("date"), "points": round(pts, 2)})
+    for c in changes if isinstance(changes, list) else []:
+        if not isinstance(c, dict):
+            continue
+        pct = _num(c.get("pct"))
+        d = _decay(c.get("date"), today)
+        if d is None or pct is None:
+            continue
+        if pct <= CUT_PCT:
+            pts = TARGET_CUT_PTS * d
+            cut += pts
+            events.append({"type": "target_cut", "firm": c.get("firm"), "date": c.get("date"), "points": round(pts, 2)})
+        elif pct >= RAISE_PCT:
+            pts = TARGET_RAISE_PTS * d
+            raise_ += pts
+            events.append({"type": "target_raise", "firm": c.get("firm"), "date": c.get("date"), "points": round(pts, 2)})
+    total = (max(DOWNGRADE_CAP, down) + min(UPGRADE_CAP, up)
+             + max(TARGET_CUT_CAP, cut) + min(TARGET_RAISE_CAP, raise_))
+    total = max(ADJUSTMENT_MIN, min(ADJUSTMENT_MAX, total))
+    return round(total, 2), events
