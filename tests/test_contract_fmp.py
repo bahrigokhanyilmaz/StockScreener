@@ -225,3 +225,38 @@ def test_enriched_stock_carries_analyst_fields(fake_fmp):
     assert any(a["firm"] == "Baird" for a in s["analyst_actions"])
     assert s["grades_unmapped"] == []
     assert s["estimates"]["target_price_avg"] == 77.5 and s["estimates"]["target_price_count"] == 2
+
+
+@pytest.mark.regression
+def test_snapshot_intu_analyst_and_valuation_fields(fake_fmp):
+    """Section 4 snapshot, INTU: 22 firms graded, 'In Line'/'Perform' mapped, no price-target rows."""
+    s = _enrich("INTU", "Intuit Inc.", eps=18.0)
+    assert s["analyst_recommendation"] == 2.39 and s["analyst_firm_count"] == 22
+    assert s["grades_unmapped"] == []
+    assert s["analyst_target_price"] is None and s["analyst_target_count"] == 0 and s["target_price_upside"] is None
+    assert s["analyst_count"] == 20 and s["estimate_thin"] == []
+    assert s["screen_price"] == 270.44 and s["screen_price_source"] == "fmp_profile"
+    assert s["eps_ntm"] == pytest.approx(23.871, abs=0.005) and s["eps_ntm_basis"] == "blend"
+    assert s["estimates"]["eps_fy1_period_end"] == "2027-07-31" and s["estimates"]["eps_fy1"] == 22.97649
+    assert s["pe_ratio"] == round(270.44 / 18.0, 2)
+    assert s["forward_pe"] == round(270.44 / s["eps_ntm"], 2)
+    assert s["price_to_fcf"] == round(270.44 / s["fcf_per_share_fmp"], 2)
+    assert s["price_to_sales"] == round(270.44 / s["revenue_per_share_fmp"], 2)
+    assert s["peg_ratio"] == round(s["forward_pe"] / (s["est_lt_growth"] * 100), 2)
+
+
+@pytest.mark.regression
+def test_snapshot_yala_analyst_and_valuation_fields(fake_fmp):
+    """Section 4 snapshot, YALA: one analyst, no grades, no targets; nothing forward-looking is invented."""
+    s = _enrich("YALA", "Yalla Group Limited", eps=0.8)
+    assert s["analyst_recommendation"] is None and s["analyst_firm_count"] == 0 and s["analyst_grades"] == []
+    assert s["analyst_target_price"] is None and s["analyst_target_count"] == 0
+    assert s["analyst_count"] == 1
+    assert s["eps_ntm"] is None and s["eps_ntm_basis"] is None
+    assert s["forward_pe"] is None and s["peg_ratio"] is None and s["target_price_upside"] is None
+    assert s["est_lt_growth"] is None and s["est_lt_revenue_growth"] is None
+    assert set(s["estimate_thin"]) == {"forward_pe", "est_lt_growth", "est_lt_revenue_growth"}
+    assert s["screen_price"] == 5.54
+    assert s["pe_ratio"] == round(5.54 / 0.8, 2)
+    assert s["fcf_per_share_fmp"] == 0.0 and s["price_to_fcf"] is None   # non-positive FMP FCF gives no P/FCF
+    assert s["price_to_sales"] == round(5.54 / s["revenue_per_share_fmp"], 2)

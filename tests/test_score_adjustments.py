@@ -123,6 +123,16 @@ def test_compute_eps_revision_matches_periods_and_thin_gate():
     assert estimates.compute_eps_revision(hist, thin, TODAY, prior=None)["fy1_7d"] is None
 
 
+@pytest.mark.regression
+def test_hlio_audit_series_revision_is_minus_1_96():
+    """Audit gap 7: HLIO eps_fy1 3.17717 (2026-11-10) to 3.115 (2026-11-20) is -1.96%."""
+    hist = {"2026-11-10": _snap(3.17717, "2026-12-31")}
+    rev = estimates.compute_eps_revision(hist, _snap(3.115, "2026-12-31"), "2026-11-20", prior=None)
+    assert rev["fy1_7d"] == pytest.approx(-1.96, abs=0.005)
+    assert rev["base_7d_date"] == "2026-11-10"
+    assert rev["new_cut"] is False
+
+
 @pytest.mark.unit
 def test_compute_eps_revision_fiscal_year_rollover_uses_period_end():
     # Base: FY1 = 2026 (3.0), FY2 = 2027 (4.0). Now FY1 = 2027 (4.4): compare with 4.0, not 3.0.

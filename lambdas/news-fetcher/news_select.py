@@ -8,8 +8,8 @@ Pure selection helpers for the news fetcher (Step 5), pure stdlib.
   the life of the guidance penalty, so the event stays selectable for extraction).
 - is_title_evidence: a short or title-only item that still evidences an earnings
   or analyst event, so it is kept despite an empty description.
-- needs_older_page: whether a TickerTick page is so recent that older stories are
-  probably still hidden behind it.
+- needs_older_page: whether a TickerTick page is full (page size) and its oldest
+  story falls within the newest 2 days, so an older page is fetched.
 - plan_tickertick_calls: decide which stocks get a (paced, capped) TickerTick call.
 - cap_articles: keep the newest articles, earnings/analyst items first.
 """

@@ -34,6 +34,25 @@ def test_intu_upside_and_forward_pe_use_canonical_price_not_t_minus_1():
     assert stock["valuation_as_of"] == "2026-11-20"
 
 
+def _recorded_close(day, symbol):
+    import json, os
+    with open(os.path.join(os.path.dirname(__file__), "fixtures", "contracts",
+                           f"polygon_grouped-daily_{day}.json")) as f:
+        return next(r["c"] for r in json.load(f)["results"] if r["T"] == symbol)
+
+
+@pytest.mark.regression
+def test_intu_price_basis_with_recorded_polygon_grouped_daily():
+    """INTU: T-1 (11-19) close 310.02 vs canonical 11-20 close 270.44, both from recorded Polygon."""
+    t1, t0 = _recorded_close("2026-11-19", "INTU"), _recorded_close("2026-11-20", "INTU")
+    assert (t1, t0) == (310.02, 270.44)
+    stock = _intu(t0)
+    stock["screen_price"] = t1
+    sc.recompute_valuation_fields(stock)
+    assert stock["target_price_upside"] == pytest.approx((342.59 - t0) / t0, abs=1e-4)
+    assert stock["forward_pe"] == round(t0 / 22.98, 2)
+
+
 @pytest.mark.regression
 def test_peg_crossing_one_at_canonical_price_fails_screen():
     ok = {"symbol": "A", "price": 90.0, "price_as_of": TODAY, "passes_screen": True, "eps_ttm": 5.0,

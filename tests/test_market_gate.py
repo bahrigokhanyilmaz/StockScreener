@@ -86,3 +86,19 @@ def test_handler_opens_on_trading_day(aws_env, monkeypatch, requests_mock):
 
     result = market_gate.handler({}, None)
     assert result["market_open"] is True
+
+
+def _contract(name):
+    import json, os
+    with open(os.path.join(os.path.dirname(__file__), "fixtures", "contracts", name)) as f:
+        return json.load(f)
+
+
+@pytest.mark.regression
+def test_recorded_polygon_calendar_closed_row_is_holiday_early_close_is_not(aws_env, requests_mock):
+    """Replays the recorded Polygon /v1/marketstatus/upcoming response."""
+    requests_mock.get(UPCOMING, json=_contract("polygon_marketstatus-upcoming.json"))
+    closed, name = market_gate.is_market_holiday("2026-11-26", "FAKE_KEY")
+    assert closed is True and "Thanksgiving" in name
+    early, _ = market_gate.is_market_holiday("2026-11-27", "FAKE_KEY")
+    assert early is False, "early-close is a trading day"

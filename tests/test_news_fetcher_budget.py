@@ -171,6 +171,23 @@ def test_tickertick_timestamps_are_utc_regardless_of_tz(monkeypatch):
     assert results == {"2026-11-10 09:21:06"}
 
 
+# ---------- investability gate (N3) ----------
+@pytest.mark.regression
+def test_passer_without_analyst_rating_is_excluded_but_tracked_stock_flows(env, monkeypatch):
+    """N3: grades now yield None when no firm graded in 365 days; such a passer is gated out of
+    Step 5, while a tracked (ACTIVE) stock with the same None still gets its news refresh."""
+    monkeypatch.setenv("DATA_TABLE_NAME", "stock-screener-data")
+    env.table.put_item(Item={"PK": "STOCK#TRK", "SK": "LATEST", "symbol": "TRK", "company_name": "Tracked Co",
+                             "tracking_status": "ACTIVE", "last_updated": "2026-11-19T00:00:00+00:00",
+                             "analyst_recommendation": None})
+    _fmp(env, {})
+    _install_http(env)
+    none_rating = {**_stock("NOAN"), "analyst_recommendation": None}
+    out = _run(env, [none_rating, _stock("RATED")])
+    symbols = {s["symbol"] for s in out["stocks_with_news"]}
+    assert symbols == {"RATED", "TRK"}
+
+
 # ---------- budget ----------
 
 def _many(n):
