@@ -35,7 +35,8 @@ from datetime import datetime, timezone
 import boto3
 
 from market_time import new_york_date
-from news_select import (cap_articles, detect_earnings_event, filter_company_articles,
+from news_select import (EVENT_WINDOW_DAYS, GUIDANCE_WINDOW_DAYS, cap_articles, detect_earnings_event,
+                         filter_company_articles, is_title_evidence, needs_older_page, newest_date,
                          plan_tickertick_calls)
 from news_text import dedupe_articles
 
@@ -58,8 +59,11 @@ TT_PHASE_BUDGET_S = 420
 TT_MIN_REMAINING_MS = 150_000
 # n=6 never reached the earnings items (HLIO: newest 6 were wrong-company noise); n=50 reaches back ~2 weeks.
 TT_FEED_SIZE = 50
-TT_MAX_AGE_DAYS = 14
+# 30 days = the guidance-penalty window; a 14-day cutoff dropped earnings coverage still inside it.
+TT_MAX_AGE_DAYS = 30
 TT_MIN_DESCRIPTION_CHARS = 40
+# A page whose 50 stories all fall in the newest 2 days hides older stories; `last=<last_id>` returns them.
+TT_MAX_EXTRA_PAGES = 2
 MAX_ARTICLES_PER_STOCK = 12
 
 # Cache
@@ -130,7 +134,12 @@ def fetch_news_batch(symbols: list[str], api_key: str, articles_per_stock: int =
             sym = story.get("symbol", "")
             if sym in result:
                 result[sym].append(_normalize_article(story))
-
+        if len(data) >= total_limit:
+            # The shared limit was hit: one busy symbol can take every row (recorded: 30 of 30 were INTU).
+            # Refetch each symbol that got fewer than its share on its own.
+            for sym in symbols:
+                if len(result[sym]) < articles_per_stock:
+                    result[sym] = fetch_news_for_ticker(sym, api_key, articles_per_stock) or result[sym]
         return result
 
     except Exception as e:
@@ -161,13 +170,16 @@ def _normalize_articles(data: list, symbol: str) -> list[dict]:
     return articles
 
 
-def fetch_tickertick_news(symbol: str, max_articles: int = TT_FEED_SIZE) -> list[dict]:
+def fetch_tickertick_page(symbol: str, last_id: str = None, max_articles: int = TT_FEED_SIZE) -> tuple:
     """
-    Fetch news from TickerTick (free, no API key needed).
+    Fetch one page of news from TickerTick (free, no API key needed).
     Catches articles from sources FMP doesn't cover (tickerreport, gurufocus, sec.gov, etc.)
-    Rate limit: 10 req/min — caller must pace.
+    `last_id` is the `last_id` of the previous response; the feed then returns older stories.
+    Rate limit: 10 req/min — caller must pace. Returns (articles, last_id).
     """
     url = f"https://api.tickertick.com/feed?q=tt:{symbol.lower()}&lang=en&n={max_articles}"
+    if last_id:
+        url += f"&last={last_id}"
     req = urllib.request.Request(url, headers={"User-Agent": "StockScreener/2.0"})
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
@@ -189,10 +201,10 @@ def fetch_tickertick_news(symbol: str, max_articles: int = TT_FEED_SIZE) -> list
                 "image": "",
                 "ticker": symbol,
             })
-        return articles
+        return articles, data.get("last_id")
     except Exception as e:
         print(f"  TickerTick error for {symbol}: {e}")
-        return []
+        return [], None
 
 
 def _decimal_number(value):
@@ -248,6 +260,22 @@ def _recent_company_articles(tt_articles: list, symbol: str, company_name: str, 
         if ts >= cutoff:
             fresh.append(a)
     return fresh
+
+
+def merge_tickertick(fmp_articles: list, tt_articles: list, symbol: str, company_name: str, today: str,
+                     prior_event_date: str = None) -> tuple:
+    """
+    Merge TickerTick stories into the FMP articles. Returns (event, articles, n_recent, n_usable).
+    The event is detected on all recent company stories first: short items (sec.gov, empty
+    Seeking Alpha) still evidence an event. Short items are then dropped unless the title
+    alone is an earnings/analyst item.
+    """
+    tt_recent = _recent_company_articles(tt_articles, symbol, company_name, today)
+    event = detect_earnings_event(fmp_articles + tt_recent, today, GUIDANCE_WINDOW_DAYS,
+                                  prior_event_date=prior_event_date)
+    usable = [a for a in tt_recent
+              if len(a.get("description") or "") >= TT_MIN_DESCRIPTION_CHARS or is_title_evidence(a)]
+    return event, fmp_articles + usable, len(tt_recent), len(usable)
 
 
 def store_raw_news(bucket_name: str, data: list, symbol: str):
@@ -390,53 +418,77 @@ def handler(event, context):
     today = new_york_date()
     stock_by_symbol = {s.get("symbol"): s for s in all_stocks}
     signals = load_latest_signals(table, symbols) if table is not None else {}
-    events = {}
+    events = {}          # event inside the 30-day guidance window (attached to the output)
+    trigger = {}         # event inside the 7-day TickerTick trigger window
     for sym in symbols:
         prior = signals.get(sym, {}).get("prior_event_date")
-        events[sym] = detect_earnings_event(all_fetched.get(sym, []), today, prior_event_date=prior)
+        fmp_articles = all_fetched.get(sym, [])
+        events[sym] = detect_earnings_event(fmp_articles, today, GUIDANCE_WINDOW_DAYS, prior_event_date=prior)
+        trigger[sym] = detect_earnings_event(fmp_articles, today, EVENT_WINDOW_DAYS)
+
+    def pending_event(sym):
+        """30-day event whose guidance has not been extracted yet."""
+        event = events.get(sym)
+        if not event:
+            return None
+        prior_guidance = signals.get(sym, {}).get("prior_guidance") or {}
+        extracted = prior_guidance.get("event_key") == f"{sym}:{event['event_date']}"
+        return None if extracted else event
 
     candidates = [{
         "symbol": sym,
         "fmp_count": len(all_fetched.get(sym, [])),
-        "earnings_event": events[sym],
+        "earnings_event": trigger[sym],
+        "pending_event": pending_event(sym),
         "divergence": bool(signals.get(sym, {}).get("news_price_divergence")),
     } for sym in symbols]
     selected, deferred = plan_tickertick_calls(candidates, TT_MAX_CALLS, today)
-    print(f"  TickerTick plan: {len(selected)} calls (cap {TT_MAX_CALLS}), {len(deferred)} deferred "
-          f"{deferred[:10]}, {sum(1 for e in events.values() if e)} earnings events, "
+    print(f"  TickerTick plan: {len(selected)} stocks (cap {TT_MAX_CALLS} calls incl. extra pages), "
+          f"{len(deferred)} deferred {deferred[:10]}, {sum(1 for e in trigger.values() if e)} events in "
+          f"{EVENT_WINDOW_DAYS}d, {sum(1 for c in candidates if c['pending_event'])} events pending guidance, "
           f"{sum(1 for c in candidates if c['divergence'])} divergence flags")
-
     # TickerTick: 10 req/min free tier, paced start-to-start so a slow response does not add idle time
     tt_started = time.monotonic()
     last_call_start = None
     calls_made = 0
+    stop = False
     for sym in selected:
-        if time.monotonic() - tt_started >= TT_PHASE_BUDGET_S:
-            print(f"  TickerTick phase budget {TT_PHASE_BUDGET_S}s reached after {calls_made} calls")
+        if stop:
             break
-        if _remaining_ms(context) < TT_MIN_REMAINING_MS:
-            print(f"  Lambda time nearly out, stopping TickerTick after {calls_made} calls")
-            break
-        if last_call_start is not None:
-            wait = TT_PACE_SECONDS - (time.monotonic() - last_call_start)
-            if wait > 0:
-                time.sleep(wait)
-        last_call_start = time.monotonic()
-        tt_articles = fetch_tickertick_news(sym)
-        calls_made += 1
-
         company_name = stock_by_symbol.get(sym, {}).get("company_name", "")
-        fmp_articles = all_fetched.get(sym, [])
-        tt_recent = _recent_company_articles(tt_articles, sym, company_name, today)
-        # Detect on the merged list first: short items (sec.gov, empty Seeking Alpha) still evidence an event
-        events[sym] = detect_earnings_event(fmp_articles + tt_recent, today,
-                                            prior_event_date=signals.get(sym, {}).get("prior_event_date"))
-        usable = [a for a in tt_recent if len(a.get("description") or "") >= TT_MIN_DESCRIPTION_CHARS]
-        all_fetched[sym] = fmp_articles + usable
-        print(f"    {sym}: TickerTick {len(tt_articles)} stories, {len(tt_recent)} about the company, "
-              f"{len(usable)} usable")
-    print(f"  TickerTick calls: planned {len(selected)}, made {calls_made}")
-
+        tt_articles, last_id, anchor = [], None, None
+        for page_no in range(1 + TT_MAX_EXTRA_PAGES):
+            if calls_made >= TT_MAX_CALLS:
+                stop = True
+                break
+            if time.monotonic() - tt_started >= TT_PHASE_BUDGET_S:
+                print(f"  TickerTick phase budget {TT_PHASE_BUDGET_S}s reached after {calls_made} calls")
+                stop = True
+                break
+            if _remaining_ms(context) < TT_MIN_REMAINING_MS:
+                print(f"  Lambda time nearly out, stopping TickerTick after {calls_made} calls")
+                stop = True
+                break
+            if last_call_start is not None:
+                wait = TT_PACE_SECONDS - (time.monotonic() - last_call_start)
+                if wait > 0:
+                    time.sleep(wait)
+            last_call_start = time.monotonic()
+            page, last_id = fetch_tickertick_page(sym, last_id)
+            calls_made += 1
+            tt_articles += page
+            if page_no == 0:
+                anchor = newest_date(page)
+            if not (last_id and needs_older_page(page, anchor, TT_FEED_SIZE)):
+                break
+        if not tt_articles:
+            continue
+        events[sym], all_fetched[sym], n_recent, n_usable = merge_tickertick(
+            all_fetched.get(sym, []), tt_articles, sym, company_name, today,
+            signals.get(sym, {}).get("prior_event_date"))
+        print(f"    {sym}: TickerTick {len(tt_articles)} stories, {n_recent} about the company, "
+              f"{n_usable} usable")
+    print(f"  TickerTick calls: planned {len(selected)} stocks, made {calls_made} calls")
     # Build output
     for symbol in symbols:
         stock_data = stock_by_symbol.get(symbol, {})

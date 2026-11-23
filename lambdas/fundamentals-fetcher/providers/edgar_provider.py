@@ -12,7 +12,7 @@ EDGAR API docs: https://www.sec.gov/edgar/sec-api-documentation
 """
 
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Optional
 
 import requests as http_requests
@@ -31,6 +31,14 @@ class EdgarProvider(DataProvider):
 
     EDGAR_BASE_URL = "https://data.sec.gov/api/xbrl/frames"
     TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
+
+    # Annual-fallback validation (TTM = annual + latest Q1 - prior Q1). The Frames API files a
+    # fiscal year under the calendar year it mostly overlaps, so a non-calendar filer's CY2025 row
+    # can be a year that ended 2025-07-31 (INTU, recorded). A valid annual for the fallback ends at
+    # most one year (plus slack for 52/53-week years) before the company's latest quarter ends;
+    # the prior annual one year further back.
+    ANNUAL_MAX_GAP_DAYS = 365 + 45
+    PRIOR_ANNUAL_MAX_GAP_DAYS = 2 * 365 + 45
 
     # SEC requires a User-Agent header with contact info
     HEADERS = {
@@ -77,6 +85,8 @@ class EdgarProvider(DataProvider):
         self._ticker_to_cik: dict[str, int] = {}
         self._cik_to_ticker: dict[int, str] = {}
         self._cik_to_company: dict[int, str] = {}
+        self._latest_quarter: str = ""            # frame name of the newest quarter with coverage
+        self._latest_ends: dict[int, str] = {}    # CIK -> period end in that frame (first tag wins)
 
     @property
     def name(self) -> str:
@@ -107,7 +117,8 @@ class EdgarProvider(DataProvider):
 
         print(f"  Loaded {len(self._ticker_to_cik)} ticker mappings")
 
-    def _fetch_frame(self, xbrl_tag: str, unit: str, is_instant: bool, year: int = None, quarter: str = None) -> dict[int, float]:
+    def _fetch_frame(self, xbrl_tag: str, unit: str, is_instant: bool, year: int = None, quarter: str = None,
+                     max_gap_days: int = None) -> dict[int, float]:
         """
         Fetch a single metric for all companies via the Frames API.
 
@@ -119,6 +130,9 @@ class EdgarProvider(DataProvider):
             year: Fiscal year (used when quarter is None)
             quarter: Specific frame string override (e.g., "CY2026Q1", "CY2025Q4I")
                     If provided, year and is_instant are ignored.
+            max_gap_days: For annual frames used by the TTM fallback. Drop a company whose row
+                    ends more than this many days before its own latest-quarter end (see
+                    ANNUAL_MAX_GAP_DAYS). A company with no latest-quarter row is kept.
 
         Returns:
             Dict mapping CIK → value for all companies that reported this metric
@@ -147,14 +161,31 @@ class EdgarProvider(DataProvider):
             for company in companies:
                 cik = company.get("cik")
                 val = company.get("val")
-                if cik is not None and val is not None:
-                    result[cik] = val
+                if cik is None or val is None:
+                    continue
+                end = company.get("end")
+                if frame == self._latest_quarter and end:
+                    self._latest_ends.setdefault(cik, end)
+                if max_gap_days is not None and self._is_stale(cik, end, max_gap_days):
+                    continue
+                result[cik] = val
 
             return result
 
         except Exception as e:
             print(f"    Warning: Failed to fetch frame {xbrl_tag}/{frame}: {e}")
             return {}
+
+    def _is_stale(self, cik: int, end: str, max_gap_days: int) -> bool:
+        """True when `end` is more than `max_gap_days` before the company's latest-quarter end."""
+        latest = self._latest_ends.get(cik)
+        if not end or not latest:
+            return False
+        try:
+            gap = (date.fromisoformat(latest) - date.fromisoformat(end)).days
+        except ValueError:
+            return False
+        return gap > max_gap_days
 
     def _fetch_all_frames(self) -> dict[str, dict[int, float]]:
         """
@@ -258,6 +289,9 @@ class EdgarProvider(DataProvider):
             latest_quarter = candidate_quarters[0]
             print(f"    Warning: no quarter with 4000+ companies, using {latest_quarter}")
 
+        self._latest_quarter = latest_quarter
+        self._latest_ends = {}
+
         # Build the 4 TTM quarters from the latest
         # Parse latest_quarter (e.g., "CY2026Q1") → year=2026, quarter=1
         lq_year = int(latest_quarter[2:6])
@@ -292,7 +326,7 @@ class EdgarProvider(DataProvider):
                 time.sleep(0.1)
 
             # Fetch annual + Q1 for fallback derivation
-            annual_data = self._fetch_frame(xbrl_tag, "USD", False, quarter=annual_period)
+            annual_data = self._fetch_frame(xbrl_tag, "USD", False, quarter=annual_period, max_gap_days=self.ANNUAL_MAX_GAP_DAYS)
             time.sleep(0.1)
             q1_data = self._fetch_frame(xbrl_tag, "USD", False, quarter=q1_current_year)
             time.sleep(0.1)
@@ -342,7 +376,7 @@ class EdgarProvider(DataProvider):
         rev_q1_current = {}
         rev_q1_prior = {}
         for rev_tag in REVENUE_TAGS_FOR_TTM:
-            frame = self._fetch_frame(rev_tag, "USD", False, quarter=annual_period)
+            frame = self._fetch_frame(rev_tag, "USD", False, quarter=annual_period, max_gap_days=self.ANNUAL_MAX_GAP_DAYS)
             for cik, val in frame.items():
                 if cik not in rev_annual:
                     rev_annual[cik] = val
@@ -397,7 +431,7 @@ class EdgarProvider(DataProvider):
         ie_q1_current = {}
         ie_q1_prior = {}
         for ie_tag in INTEREST_EXPENSE_TAGS:
-            frame = self._fetch_frame(ie_tag, "USD", False, quarter=annual_period)
+            frame = self._fetch_frame(ie_tag, "USD", False, quarter=annual_period, max_gap_days=self.ANNUAL_MAX_GAP_DAYS)
             for cik, val in frame.items():
                 if cik not in ie_annual:
                     ie_annual[cik] = val
@@ -449,7 +483,7 @@ class EdgarProvider(DataProvider):
         capex_q1_current = {}
         capex_q1_prior = {}
         for capex_tag in CAPEX_TAGS:
-            frame = self._fetch_frame(capex_tag, "USD", False, quarter=annual_period)
+            frame = self._fetch_frame(capex_tag, "USD", False, quarter=annual_period, max_gap_days=self.ANNUAL_MAX_GAP_DAYS)
             for cik, val in frame.items():
                 if cik not in capex_annual:
                     capex_annual[cik] = val
@@ -501,7 +535,7 @@ class EdgarProvider(DataProvider):
         oi_q1_current = {}
         oi_q1_prior = {}
         for oi_tag in OPERATING_INCOME_TAGS:
-            frame = self._fetch_frame(oi_tag, "USD", False, quarter=annual_period)
+            frame = self._fetch_frame(oi_tag, "USD", False, quarter=annual_period, max_gap_days=self.ANNUAL_MAX_GAP_DAYS)
             for cik, val in frame.items():
                 if cik not in oi_annual:
                     oi_annual[cik] = val
@@ -553,7 +587,7 @@ class EdgarProvider(DataProvider):
         ocf_q1_current = {}
         ocf_q1_prior = {}
         for ocf_tag in OPERATING_CF_TAGS:
-            frame = self._fetch_frame(ocf_tag, "USD", False, quarter=annual_period)
+            frame = self._fetch_frame(ocf_tag, "USD", False, quarter=annual_period, max_gap_days=self.ANNUAL_MAX_GAP_DAYS)
             for cik, val in frame.items():
                 if cik not in ocf_annual:
                     ocf_annual[cik] = val
@@ -596,7 +630,7 @@ class EdgarProvider(DataProvider):
             q1_2yb = f"CY{lq_year - 2}Q1"
 
             for tag in xbrl_tags:
-                frame = self._fetch_frame(tag, "USD", False, quarter=prior_annual_period)
+                frame = self._fetch_frame(tag, "USD", False, quarter=prior_annual_period, max_gap_days=self.PRIOR_ANNUAL_MAX_GAP_DAYS)
                 for cik, val in frame.items():
                     if cik not in prior_ann_data:
                         prior_ann_data[cik] = val

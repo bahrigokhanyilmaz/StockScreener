@@ -36,6 +36,7 @@ from boto3.dynamodb.conditions import Key, Attr
 # US-Eastern business-date helper (dependency-free). Mark/track dates are keyed
 # on the US market day, consistent with the pipeline.
 from et_date import eastern_today
+from news_select import filter_company_articles
 
 # DynamoDB
 dynamodb = boto3.resource("dynamodb")
@@ -267,6 +268,10 @@ def get_stock_news(ticker: str):
         if resp.status_code == 200:
             data = resp.json()
             stories = data.get("stories", [])
+            # TickerTick tags every story that mentions the name (AMD Helios, Helios Towers) with the ticker
+            latest = table.get_item(Key={"PK": f"STOCK#{ticker.upper()}", "SK": "LATEST"},
+                                    ProjectionExpression="company_name").get("Item") or {}
+            stories = filter_company_articles(stories, ticker.upper(), latest.get("company_name", ""))
             articles = [{
                 "title": s.get("title", ""),
                 "description": s.get("description", ""),

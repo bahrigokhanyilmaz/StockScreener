@@ -1,0 +1,58 @@
+{
+ "sentiment_input_title": "Helios Technologies (NYSE:HLIO) Price Target Cut to $65.00 by Analysts at Stifel Nicolaus",
+ "sentiment_output": {
+  "relevant": true,
+  "sentiment": -0.35,
+  "confidence": 0.65,
+  "summary": "Stifel Nicolaus cut its price target for HLIO by 17% while maintaining a buy rating, suggesting reduced near-term upside despite continued positive conviction.",
+  "risk_flags": []
+ },
+ "guidance_input_chars": 12562,
+ "guidance_output": {
+  "guidance_vs_prior": "raised",
+  "guidance_vs_consensus": "below",
+  "margin_outlook": "down",
+  "demand_outlook": "up",
+  "one_time_or_pull_forward_flag": true,
+  "analyst_actions": [
+   {
+    "firm": "JPMorgan Chase & Co.",
+    "action": "target cut",
+    "target": "$90.00"
+   },
+   {
+    "firm": "Stifel Nicolaus",
+    "action": "target cut",
+    "target": "$65.00"
+   }
+  ],
+  "key_quotes_or_numbers": [
+   "Full year 2026 sales guidance raised to $895M-$902M from prior $880M-$900M",
+   "Q4 2026 EPS guidance $0.60-$0.67 below consensus estimate of $0.74",
+   "$4M-$5M pull-forward sales from customers ordering ahead of price increases"
+  ],
+  "evidence_fields_present": [
+   "guidance_vs_prior",
+   "guidance_vs_consensus",
+   "margin_outlook",
+   "demand_outlook",
+   "one_time_or_pull_forward_flag"
+  ],
+  "verdict": "negative",
+  "confidence": 0.75,
+  "event_key": "HLIO:2026-11-05",
+  "event_date": "2026-11-05",
+  "extracted_at": "2026-11-21T11:00:39.228103+00:00",
+  "extracted_on": "2026-11-21",
+  "extraction_count": 1,
+  "input_chars": 12562,
+  "input_titles": [
+   "Helios (HLIO) Q3 2026 Earnings Call Transcript",
+   "Helios Technologies (NYSE:HLIO) Stock Gets Price Target Reduction from JPMorgan Chase & Co.",
+   "Helios Technologies (NYSE:HLIO) Price Target Cut to $65.00 by Analysts at Stifel Nicolaus",
+   "Helios Technologies Q3 Earnings Call Highlights",
+   "Helios Technologies Inc (HLIO) (Q3 2026) Earnings Call Highlights: Record Q3 Sales of $230 ..."
+  ],
+  "model": "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+ }
+}

@@ -3,7 +3,13 @@ Pure selection helpers for the news fetcher (Step 5), pure stdlib.
 
 - is_company_article / filter_company_articles: drop TickerTick stories about
   other companies (the feed tags every story that mentions "Helios" with HLIO).
-- detect_earnings_event: find an earnings event in the last 7 days from titles.
+- detect_earnings_event: find an earnings event from titles. Two windows: 7 days
+  (EVENT_WINDOW_DAYS, triggers a TickerTick call) and 30 days (GUIDANCE_WINDOW_DAYS,
+  the life of the guidance penalty, so the event stays selectable for extraction).
+- is_title_evidence: a short or title-only item that still evidences an earnings
+  or analyst event, so it is kept despite an empty description.
+- needs_older_page: whether a TickerTick page is so recent that older stories are
+  probably still hidden behind it.
 - plan_tickertick_calls: decide which stocks get a (paced, capped) TickerTick call.
 - cap_articles: keep the newest articles, earnings/analyst items first.
 """
@@ -13,7 +19,8 @@ from datetime import date, timedelta
 
 from news_text import published_utc
 
-EVENT_WINDOW_DAYS = 7
+EVENT_WINDOW_DAYS = 7          # a new event this recent triggers a TickerTick call
+GUIDANCE_WINDOW_DAYS = 30      # matches the 30-day decay of the guidance penalty
 
 _LEGAL_SUFFIXES = {
     "inc", "corp", "corporation", "co", "company", "ltd", "limited", "plc",
@@ -120,27 +127,57 @@ def detect_earnings_event(articles: list, today: str, window_days: int = EVENT_W
     return {"event_date": event_date.isoformat(), "evidence_titles": [t for _, t in hits[:3]]}
 
 
+def is_title_evidence(article: dict) -> bool:
+    """True when the title alone is an earnings or analyst item (not a scheduling notice)."""
+    title = article.get("title") or ""
+    return bool((_EARNINGS_TITLE.search(title) or _ANALYST_TITLE.search(title))
+                and not _SCHEDULING_TITLE.search(title))
+
+
+def newest_date(articles: list):
+    dates = [d for d in (_published_date(a) for a in articles) if d]
+    return max(dates) if dates else None
+
+
+def needs_older_page(page: list, anchor_date, page_size: int) -> bool:
+    """
+    True when `page` is full and its oldest story is within the newest 2 calendar
+    days of `anchor_date` (the newest story of the first page): the page is all
+    recent, so older stories may still be behind it.
+    """
+    if len(page) < page_size or anchor_date is None:
+        return False
+    dates = [d for d in (_published_date(a) for a in page) if d]
+    if not dates:
+        return False
+    return min(dates) >= anchor_date - timedelta(days=1)
+
+
 def plan_tickertick_calls(candidates: list, max_calls: int, today: str) -> tuple:
     """
     Choose which stocks get a TickerTick call. Candidate:
-    {symbol, fmp_count, earnings_event, divergence}. Eligible when divergence is
-    set, an earnings event is present, or fewer than 4 FMP articles.
-
-    Order: divergence first, then earnings events (newest first), then stocks
-    that are only under-covered, rotated by the day number so every stock gets
-    a turn when the cap binds. Returns (selected, deferred) symbol lists.
+    {symbol, fmp_count, earnings_event, pending_event, divergence}.
+    `earnings_event` is an event inside the 7-day trigger window; `pending_event`
+    is an event inside the 30-day guidance window whose guidance is not yet
+    extracted. Eligible when divergence is set, either event is present, or
+    fewer than 4 FMP articles.
+    Order: divergence first, then 7-day events (newest first), then pending
+    30-day events (newest first), then stocks that are only under-covered,
+    rotated by the day number so every stock gets a turn when the cap binds.
+    Returns (selected, deferred) symbol lists.
     """
     priority, under_covered = [], []
     for c in candidates:
-        if c.get("divergence") or c.get("earnings_event"):
+        if c.get("divergence") or c.get("earnings_event") or c.get("pending_event"):
             priority.append(c)
         elif c.get("fmp_count", 0) < 4:
             under_covered.append(c)
 
     def priority_key(c):
         event = c.get("earnings_event") or {}
-        return (not c.get("divergence"), not event, _neg_date(event.get("event_date")), c["symbol"])
-
+        pending = c.get("pending_event") or {}
+        return (not c.get("divergence"), not event, _neg_date(event.get("event_date")),
+                not pending, _neg_date(pending.get("event_date")), c["symbol"])
     priority.sort(key=priority_key)
     under_covered.sort(key=lambda c: c["symbol"])
     if under_covered:

@@ -95,7 +95,8 @@ def analyze_article(article: dict, ticker: str, company_name: str, model_id: str
         company_name=company_name,
         title=article.get("title", ""),
         source=article.get("source", ""),
-        description=article.get("description", "")[:2000],  # Limit text to save tokens
+        # Title-only items (an earnings or analyst headline with no body) use the title as the text
+        description=(article.get("description") or article.get("title") or "")[:2000],  # Limit text to save tokens
     )
 
     try:
@@ -194,6 +195,17 @@ Return ONLY valid JSON (no markdown):
 """
 
 
+def _clamp_competition_score(value, default: int) -> int:
+    """Integer 1-5. Out-of-range values clamp to the nearest bound; non-numeric values use `default` (HHI)."""
+    if isinstance(value, bool):
+        return default
+    try:
+        number = int(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return max(1, min(5, number))
+
+
 def assess_competition(stock: dict, analyzed_articles: list, model_id: str) -> dict:
     """
     Make one Claude call per stock to assess competitive landscape.
@@ -242,7 +254,7 @@ def assess_competition(stock: dict, analyzed_articles: list, model_id: str) -> d
         analysis = json.loads(text)
         return {
             "hhi_score": hhi_score,
-            "competition_score": int(analysis.get("competition_score", hhi_score)),
+            "competition_score": _clamp_competition_score(analysis.get("competition_score"), hhi_score),
             "ai_threat": analysis.get("ai_threat", ""),
             "competition_reasoning": analysis.get("reasoning", ""),
         }

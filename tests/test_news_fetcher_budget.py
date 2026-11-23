@@ -161,7 +161,7 @@ def test_tickertick_timestamps_are_utc_regardless_of_tz(monkeypatch):
         for tz in ("UTC", "Asia/Tokyo", "America/Los_Angeles"):
             os.environ["TZ"] = tz
             real_time.tzset()
-            results.add(fh.fetch_tickertick_news("ACME")[0]["published_at"])
+            results.add(fh.fetch_tickertick_page("ACME")[0][0]["published_at"])
     finally:
         if old_tz is None:
             os.environ.pop("TZ", None)
