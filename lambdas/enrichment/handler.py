@@ -11,7 +11,7 @@ Stage 1 — Bulk data (0 per-symbol calls):
 
 Stage 2 — Local compute & pre-filter (in-memory, milliseconds):
   - Calculate P/E locally: Price ÷ EPS (no API needed)
-  - Apply hard filters: P/E < industry quartile, D/E < 1 (or ICR>3), QR > 1, OpMargin > 0
+  - Apply hard filters: P/E < industry median, D/E < 1 (or ICR>3), QR > 1, OpMargin > 0
   - ~69 → ~30-50 survivors
 
 Stage 3 — FMP enrichment (only for survivors):
@@ -155,13 +155,14 @@ def fetch_all_prices(polygon_key: str, date: str) -> dict[str, float]:
 
 def local_prefilter(stocks: list, prices: dict) -> tuple[list, list, dict, dict, dict]:
     """
-    Calculate P/E locally, compute industry P/E quartiles, and apply filters.
-    
+    Calculate P/E locally, compute industry P/E medians, and apply filters.
+
     P/E filter is industry-relative: a stock passes if its P/E is below the
-    lower quartile (25th percentile) of its SEC SIC industry group.
-    This means "cheaper than 75% of peers in the same industry."
-    
-    Returns (candidates_for_fmp, all_stocks_with_price, industry_pe_quartiles).
+    median (50th percentile) of its SEC SIC industry group.
+    This means "cheaper than the median peer in the same industry."
+
+    Returns (candidates_for_fmp, all_stocks_with_price, industry_pe_median,
+    industry_pe_q1, pe_source_by_industry). The Q1 dict is persisted for display only.
     """
     import json
     import boto3
@@ -179,7 +180,7 @@ def local_prefilter(stocks: list, prices: dict) -> tuple[list, list, dict, dict,
             stock["price"] = price
 
             # Calculate P/E locally: Price ÷ TTM EPS (from EDGAR). eps_ttm is stored so
-            # later steps re-price the same EPS basis the industry quartile uses.
+            # later steps re-price the same EPS basis the industry median uses.
             eps = stock.get("eps")
             stock["eps_ttm"] = eps
             stock["pe_ratio"] = round(price / eps, 2) if eps and eps > 0 else None
@@ -199,10 +200,10 @@ def local_prefilter(stocks: list, prices: dict) -> tuple[list, list, dict, dict,
 
         all_enriched.append(stock)
 
-    # Step 2: Load industry map and compute P/E lower quartile per industry
+    # Step 2: Load industry map and compute P/E median per industry
     # Uses ALL stocks from Step 1 (full universe ~4,500) for meaningful industry samples,
     # not just the 70 pre-screen passers.
-    industry_pe_quartiles = {}
+    industry_pe_median = {}
     industry_pe_q1 = {}
     pe_source_by_industry = {}
     industry_ps_median = {}  # industry name -> median P/S (for revenue-accel flag)
@@ -249,7 +250,7 @@ def local_prefilter(stocks: list, prices: dict) -> tuple[list, list, dict, dict,
 
                 if price and eps and eps > 0:
                     pe = price / eps
-                    # Sanity checks: exclude data artifacts from quartile computation
+                    # Sanity checks: exclude data artifacts from median computation
                     # P/E < 1 means EPS > price (impossible without one-time gains)
                     # EPS > revenue/share means net income > revenue (impossible for normal ops)
                     if pe < 1:
@@ -261,19 +262,19 @@ def local_prefilter(stocks: list, prices: dict) -> tuple[list, list, dict, dict,
                     if sic4:
                         pe_by_sic[sic4].append(pe)
 
-            # Median (+ Q1) per SIC, with 3-digit fallback for thin 4-digit industries.
+            # Median (+ Q1, display only) per SIC, with 3-digit fallback for thin 4-digit industries.
             thresholds = compute_industry_pe_thresholds(pe_by_sic)
             # Map SIC-keyed thresholds back to industry-name keyed dicts (used by the
             # rest of the pipeline + DynamoDB persistence, which key on industry name).
             for sic4, med in thresholds["median"].items():
                 industry = sic_to_industry.get(sic4)
                 if industry:
-                    industry_pe_quartiles[industry] = med
+                    industry_pe_median[industry] = med
                     industry_pe_q1[industry] = thresholds["q1"].get(sic4, med)
                     pe_source_by_industry[industry] = thresholds["source"].get(sic4, "4-digit")
 
             fb = sum(1 for v in thresholds["source"].values() if v == "3-digit")
-            print(f"  Computed P/E median for {len(industry_pe_quartiles)} industries "
+            print(f"  Computed P/E median for {len(industry_pe_median)} industries "
                   f"({fb} via 3-digit fallback) from {len(all_universe_stocks)} stocks")
 
             # Industry-median P/S (same SIC + 3-digit fallback), mapped to names.
@@ -291,12 +292,12 @@ def local_prefilter(stocks: list, prices: dict) -> tuple[list, list, dict, dict,
                 entry = industry_map.get(symbol)
                 if entry:
                     stock["_sic_industry"] = entry["industry"]
-                    stock["_pe_industry_q1"] = industry_pe_quartiles.get(entry["industry"])
-                    stock["pe_industry_q1"] = stock["_pe_industry_q1"]
+                    stock["_pe_industry_median"] = industry_pe_median.get(entry["industry"])
+                    stock["pe_industry_median"] = stock["_pe_industry_median"]
                     stock["_pe_threshold_source"] = pe_source_by_industry.get(entry["industry"])
                     stock["_industry_ps_median"] = industry_ps_median.get(entry["industry"])
     except Exception as e:
-        print(f"  Warning: Could not compute industry P/E quartiles: {e}")
+        print(f"  Warning: Could not compute industry P/E medians: {e}")
 
     # Price-dependent pre-filter: only checks conditions Step 2 cannot evaluate
     # (Step 2 has no prices, so it can't compute P/E, PEG, or P/FCF)
@@ -312,7 +313,7 @@ def local_prefilter(stocks: list, prices: dict) -> tuple[list, list, dict, dict,
         if price is None:
             continue
 
-        pe_threshold = stock.get("_pe_industry_q1") or 50
+        pe_threshold = stock.get("_pe_industry_median") or 50
         pe_passes = pe is not None and pe > 0 and pe < pe_threshold
         peg_passes = peg is not None and peg > 0 and peg < 1.0
         pfcf_passes = pfcf is not None and pfcf > 0 and pfcf < 20
@@ -336,7 +337,7 @@ def local_prefilter(stocks: list, prices: dict) -> tuple[list, list, dict, dict,
             # this run's recomputed values so the dashboard matches reality.
             _refresh_latest_valuation(stock)
 
-    return candidates, all_enriched, industry_pe_quartiles, industry_pe_q1, pe_source_by_industry
+    return candidates, all_enriched, industry_pe_median, industry_pe_q1, pe_source_by_industry
 
 
 def _refresh_latest_valuation(stock: dict):
@@ -393,7 +394,7 @@ ENRICHED_LATEST_FIELDS = (
     "analyst_target_changes", "target_price_upside", "screen_price", "screen_price_source",
     "fcf_per_share_fmp", "revenue_per_share_fmp", "price_to_fcf", "price_to_sales",
     "peg_ratio", "eps_growth_fy", "revenue_growth_fy", "growth_fy_period",
-    "eps_growth_basis", "revenue_growth_basis", "pe_industry_q1",
+    "eps_growth_basis", "revenue_growth_basis", "pe_industry_median",
     "estimates", "shares_implied",
 )
 
@@ -766,7 +767,7 @@ def run_fmp_enrichment(candidates: list, tracked: list, api_key: str, business_d
 
 def compute_industry_pe_thresholds(pe_by_sic: dict):
     """
-    Compute per-SIC P/E median + 25th-percentile thresholds, with a 3-digit
+    Compute per-SIC P/E median (the screening threshold) + 25th percentile (display only), with a 3-digit
     fallback for thin 4-digit industries.
 
     pe_by_sic: {sic4 (str): [pe, pe, ...]} — valid P/Es grouped by 4-digit SIC.
@@ -917,7 +918,7 @@ def enrich_with_fmp(stock: dict, ratios: dict, growth: dict,
 
     # --- Per-share inputs (stored so Step 7 can re-price) ---
     eps = _number(stock.get("eps"))
-    stock["eps_ttm"] = eps                                  # EDGAR TTM EPS, same basis as the industry quartile
+    stock["eps_ttm"] = eps                                  # EDGAR TTM EPS, same basis as the industry median
     stock["fcf_per_share_fmp"] = _number(ratios.get("freeCashFlowPerShareTTM"))
     stock["revenue_per_share_fmp"] = _number(ratios.get("revenuePerShareTTM"))
     pe_fmp = ratios.get("priceToEarningsRatioTTM")
@@ -1083,7 +1084,7 @@ def handler(event, context):
 
     # STAGE 2: Local P/E calculation + pre-filter (zero API calls)
     print(f"  Stage 2: Local P/E + industry-relative pre-filter...")
-    candidates, all_enriched, industry_pe_quartiles, industry_pe_q1, pe_source_by_industry = local_prefilter(passing, all_prices)
+    candidates, all_enriched, industry_pe_median, industry_pe_q1, pe_source_by_industry = local_prefilter(passing, all_prices)
     print(f"  Pre-filter: {len(candidates)} candidates for FMP (from {len(passing)})")
 
     # STAGE 3: FMP enrichment (parallel, rate limited) + N1 tracked-stock refresh
@@ -1117,8 +1118,8 @@ def handler(event, context):
     pe_count = sum(1 for s in final_candidates if s.get("pe_ratio") is not None)
     peg_count = sum(1 for s in final_candidates if s.get("peg_ratio") is not None)
 
-    # Persist industry P/E quartiles to DynamoDB (for full screen + dashboard)
-    if industry_pe_quartiles:
+    # Persist industry P/E medians (+ Q1 for display) to DynamoDB (for full screen + dashboard)
+    if industry_pe_median:
         try:
             import boto3 as _boto3
             from decimal import Decimal
@@ -1128,7 +1129,7 @@ def handler(event, context):
                 _table = _dynamodb.Table(_table_name)
                 today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
                 with _table.batch_writer() as batch:
-                    for industry, median_pe in industry_pe_quartiles.items():
+                    for industry, median_pe in industry_pe_median.items():
                         q1_pe = industry_pe_q1.get(industry, median_pe)
                         source = pe_source_by_industry.get(industry, "4-digit")
                         # Update existing INDUSTRY_AVG item with both pe thresholds
@@ -1148,9 +1149,9 @@ def handler(event, context):
                                 ":ind": industry,
                             },
                         )
-                print(f"  Persisted P/E median + Q1 for {len(industry_pe_quartiles)} industries")
+                print(f"  Persisted P/E median + Q1 for {len(industry_pe_median)} industries")
         except Exception as e:
-            print(f"  Warning: Could not persist P/E quartiles: {e}")
+            print(f"  Warning: Could not persist P/E medians: {e}")
 
     result = {
         "enriched_stocks": final_candidates,
@@ -1165,7 +1166,7 @@ def handler(event, context):
             "tracked_refreshed": fmp["tracked_refreshed"],
             "fmp_calls": fmp["fmp_calls"],
             "fmp_deferred": fmp["deferred"],
-            "industries_with_pe_quartile": len(industry_pe_quartiles),
+            "industries_with_pe_median": len(industry_pe_median),
             "duration_seconds": duration,
             "timestamp": end_time.isoformat(),
         },

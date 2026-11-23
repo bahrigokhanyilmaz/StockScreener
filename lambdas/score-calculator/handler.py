@@ -331,9 +331,24 @@ CARRIED_LATEST_FIELDS = (
     "analyst_target_changes", "target_price_upside", "screen_price", "screen_price_source",
     "fcf_per_share_fmp", "revenue_per_share_fmp", "price_to_fcf", "price_to_sales",
     "peg_ratio", "eps_growth_fy", "revenue_growth_fy", "growth_fy_period",
-    "eps_growth_basis", "revenue_growth_basis", "pe_industry_q1",
+    "eps_growth_basis", "revenue_growth_basis", "pe_industry_median",
     "estimates", "shares_implied",
 )
+# Stored field renamed (it always held the industry median, not Q1). Legacy LATEST items
+# keep the old name until Step 7 rewrites them, so the old name is still read here.
+LEGACY_FIELD_RENAMES = {"pe_industry_q1": "pe_industry_median"}
+_LEGACY_FIELDS = tuple(LEGACY_FIELD_RENAMES)
+
+
+def _apply_legacy_renames(item: dict) -> None:
+    """Map legacy field names onto their current names (current name wins) and drop the old."""
+    for old, new in LEGACY_FIELD_RENAMES.items():
+        if old in item:
+            if item.get(new) is None and item[old] is not None:
+                item[new] = item[old]
+            del item[old]
+
+
 _VALUATION_INPUTS = ("eps_ttm", "eps_ntm", "fcf_per_share_fmp", "revenue_per_share_fmp")
 
 
@@ -355,7 +370,7 @@ def recompute_valuation_fields(stock: dict) -> None:
     stock.update(recompute_valuation(stock, price))
     stock["valuation_price"] = price
     stock["valuation_as_of"] = stock.get("price_as_of")
-    failed = recheck_hard_filters(stock, stock.get("pe_industry_q1"))
+    failed = recheck_hard_filters(stock, stock.get("pe_industry_median"))
     stock["valuation_failed"] = failed
     if failed and stock.get("passes_screen"):
         stock["passes_screen"] = False
@@ -969,7 +984,7 @@ def persist_to_dynamodb(scored_stocks: list, today: str):
                 "eps_ntm": stock.get("eps_ntm"),
                 "eps_ntm_basis": stock.get("eps_ntm_basis"),
                 "pe_ratio_fmp": stock.get("pe_ratio_fmp"),
-                "pe_industry_q1": stock.get("pe_industry_q1"),
+                "pe_industry_median": stock.get("pe_industry_median"),
                 "screen_price": stock.get("screen_price"),
                 "screen_price_source": stock.get("screen_price_source"),
                 "valuation_price": stock.get("valuation_price"),
@@ -1245,7 +1260,7 @@ BACKFILL_PROJECTION = ", ".join(dict.fromkeys((
     "operating_margin", "revenue_growth_yoy", "eps_growth_yoy", "est_lt_growth",
     "est_lt_revenue_growth", "forward_pe", "interest_coverage_ratio", "analyst_recommendation",
     "target_price_upside", "analyst_target_price", "market_cap", "company_description", "logo",
-    "weburl", "sector", "industry", *CARRIED_LATEST_FIELDS)))
+    "weburl", "sector", "industry", *CARRIED_LATEST_FIELDS, *_LEGACY_FIELDS)))
 
 
 def backfill_from_latest(stocks: list):
@@ -1273,6 +1288,7 @@ def backfill_from_latest(stocks: list):
                                     stock[key] = _from_decimal(val)  # nested Decimals break the Lambda JSON response
                                 else:
                                     stock[key] = float(val) if isinstance(val, (int, float)) or (hasattr(val, 'is_finite') and val.is_finite()) else val
+                        _apply_legacy_renames(stock)
                         print(f"    Backfilled {symbol} from DynamoDB (fundamental_score={existing.get('fundamental_score')})")
                 except Exception as e:
                     print(f"    Warning: Could not backfill {symbol}: {e}")
@@ -1294,12 +1310,13 @@ def _carry_forward_enrichment(table, stocks: list):
         try:
             prev = table.get_item(
                 Key={"PK": f"STOCK#{symbol}", "SK": "LATEST"},
-                ProjectionExpression=", ".join(CARRIED_LATEST_FIELDS),
+                ProjectionExpression=", ".join((*CARRIED_LATEST_FIELDS, *_LEGACY_FIELDS)),
             ).get("Item", {})
         except Exception as e:
             print(f"    Warning: Could not carry forward {symbol}: {type(e).__name__}")
             continue
         prev = _from_decimal(prev)
+        _apply_legacy_renames(prev)
         for key in CARRIED_LATEST_FIELDS:
             if key == "estimates":
                 if not has_estimate_data(stock.get("estimates")) and has_estimate_data(prev.get("estimates")):

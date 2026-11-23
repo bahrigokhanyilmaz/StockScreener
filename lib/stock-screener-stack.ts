@@ -347,7 +347,7 @@ export class StockScreenerStack extends cdk.Stack {
     rawDataBucket.grantReadWrite(stockScreener);
     dataTable.grantWriteData(stockScreener);
 
-    // Step 3: SSM read (Twelve Data key) + S3 read/write (pipeline I/O) + DynamoDB write (P/E quartiles)
+    // Step 3: SSM read (Twelve Data key) + S3 read/write (pipeline I/O) + DynamoDB write (P/E medians)
     rawDataBucket.grantReadWrite(priceEnrichment);
     dataTable.grantReadWriteData(priceEnrichment);
     priceEnrichment.addToRolePolicy(new iam.PolicyStatement({

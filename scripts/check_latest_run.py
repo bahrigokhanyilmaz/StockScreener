@@ -23,7 +23,7 @@ for prefix, label in [('step2_prescreen', 'Pre-screen'), ('step3_enriched', 'Enr
             print(f"{label}: {meta.get('prices_matched', '?')} prices, "
                   f"{meta.get('local_prefilter_pass', '?')} pass prefilter, "
                   f"{meta.get('finnhub_enriched', '?')} Finnhub enriched, "
-                  f"PE quartiles: {meta.get('industries_with_pe_quartile', '?')}")
+                  f"PE medians: {meta.get('industries_with_pe_median', '?')}")
         elif label == 'Full screen':
             print(f"{label}: {len(passing)} pass")
             if passing:

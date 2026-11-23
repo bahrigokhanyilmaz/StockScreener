@@ -20,7 +20,7 @@
       "step": 1,
       "data_format": "ratio",
       "industry_relative": true,
-      "description": "P/E must be below the lower quartile (25th percentile) of the stock's SEC SIC industry group."
+      "description": "P/E must be below the median (50th percentile) of the stock's SEC SIC industry group."
     },
     "peg_ratio": {
       "label": "PEG Ratio",

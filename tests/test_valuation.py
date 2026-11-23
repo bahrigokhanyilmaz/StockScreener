@@ -114,7 +114,7 @@ FILTERS = json.load(open(os.path.join(REPO_ROOT, "shared", "config", "screener-f
     (-3.0, 0.5, 10.0, 12.0), (-3.0, 0.5, 10.0, None), (50.0, 0.5, 10.0, None), (51.0, 0.5, 10.0, None),
 ])
 def test_recheck_agrees_with_screen_stock(pe, peg, pfcf, q1):
-    stock = {"pe_ratio": pe, "peg_ratio": peg, "price_to_fcf": pfcf, "_pe_industry_q1": q1}
+    stock = {"pe_ratio": pe, "peg_ratio": peg, "price_to_fcf": pfcf, "_pe_industry_median": q1}
     res = screener.screen_stock(stock, FILTERS)["filter_results"]
     expected_failed = sorted(k for k in ("pe_ratio", "peg_ratio", "price_to_fcf") if not res[k]["passes"])
     assert sorted(v.recheck_hard_filters(

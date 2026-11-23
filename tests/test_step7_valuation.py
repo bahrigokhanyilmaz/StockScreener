@@ -18,7 +18,7 @@ def _intu(price):
     return {"symbol": "INTU", "price": price, "price_as_of": "2026-11-20", "passes_screen": True,
             "eps_ttm": 12.0, "eps_ntm": 22.98, "est_lt_growth": 0.16,
             "fcf_per_share_fmp": 20.0, "revenue_per_share_fmp": 50.0,
-            "analyst_target_price": 342.59, "pe_industry_q1": 40.0,
+            "analyst_target_price": 342.59, "pe_industry_median": 40.0,
             "pe_ratio": 25.9, "forward_pe": 13.5, "target_price_upside": 0.105,
             "screen_price": 310.02}
 
@@ -57,7 +57,7 @@ def test_intu_price_basis_with_recorded_polygon_grouped_daily():
 def test_peg_crossing_one_at_canonical_price_fails_screen():
     ok = {"symbol": "A", "price": 90.0, "price_as_of": TODAY, "passes_screen": True, "eps_ttm": 5.0,
           "eps_ntm": 10.0, "est_lt_growth": 0.10, "fcf_per_share_fmp": 10.0,
-          "revenue_per_share_fmp": 30.0, "pe_industry_q1": 30.0}
+          "revenue_per_share_fmp": 30.0, "pe_industry_median": 30.0}
     sc.recompute_valuation_fields(ok)
     assert ok["peg_ratio"] == 0.9 and ok["passes_screen"] is True
     bad = {**ok, "price": 110.0, "passes_screen": True}
@@ -72,7 +72,7 @@ def test_failing_stock_is_written_as_grace(dynamodb_table, monkeypatch):
     monkeypatch.setattr(sc, "dynamodb", boto3.resource("dynamodb", region_name="us-east-2"))
     stock = {"symbol": "A", "price": 110.0, "price_as_of": TODAY, "passes_screen": True, "eps_ttm": 5.0,
              "eps_ntm": 10.0, "est_lt_growth": 0.10, "fcf_per_share_fmp": 10.0,
-             "revenue_per_share_fmp": 30.0, "pe_industry_q1": 30.0}
+             "revenue_per_share_fmp": 30.0, "pe_industry_median": 30.0}
     sc.recompute_valuation_fields(stock)
     sc.persist_to_dynamodb([sc.calculate_investability_score(stock, [], TODAY)], TODAY)
     assert dynamodb_table.get_item(Key={"PK": "STOCK#A", "SK": "LATEST"})["Item"]["tracking_status"] == "GRACE"
@@ -85,10 +85,10 @@ def test_failing_stock_is_written_as_grace(dynamodb_table, monkeypatch):
 def test_recheck_agrees_with_screen_stock(price, q1):
     stock = {"symbol": "A", "price": price, "price_as_of": TODAY, "passes_screen": True, "eps_ttm": 5.0,
              "eps_ntm": 10.0, "est_lt_growth": 0.10, "fcf_per_share_fmp": 10.0,
-             "revenue_per_share_fmp": 30.0, "pe_industry_q1": q1}
+             "revenue_per_share_fmp": 30.0, "pe_industry_median": q1}
     sc.recompute_valuation_fields(stock)
     screen_in = {k: stock.get(k) for k in ("pe_ratio", "peg_ratio", "price_to_fcf")}
-    screen_in["_pe_industry_q1"] = q1
+    screen_in["_pe_industry_median"] = q1
     res = screener.screen_stock(screen_in, _filters())["filter_results"]
     screener_failed = sorted(n for n in ("pe_ratio", "peg_ratio", "price_to_fcf") if not res[n]["passes"])
     assert sorted(stock.get("valuation_failed", [])) == screener_failed
@@ -180,7 +180,7 @@ def test_persist_writes_new_fields_and_calc_version(dynamodb_table, monkeypatch)
     sc.persist_to_dynamodb([sc.calculate_investability_score(stock, [], TODAY)], TODAY)
     latest = dynamodb_table.get_item(Key={"PK": "STOCK#INTU", "SK": "LATEST"})["Item"]
     assert latest["calc_version"] == 2
-    for k in ("eps_ttm", "eps_ntm", "eps_ntm_basis", "pe_ratio_fmp", "pe_industry_q1", "screen_price",
+    for k in ("eps_ttm", "eps_ntm", "eps_ntm_basis", "pe_ratio_fmp", "pe_industry_median", "screen_price",
               "valuation_price", "valuation_as_of", "fcf_per_share_fmp", "revenue_per_share_fmp",
               "analyst_actions", "analyst_target_changes", "estimate_thin", "grades_unmapped",
               "eps_revision"):
@@ -209,12 +209,12 @@ def test_backfilled_stock_gets_enrichment_fields_from_latest(dynamodb_table, mon
     dynamodb_table.put_item(Item={
         "PK": "STOCK#G", "SK": "LATEST", "fundamental_score": Decimal("55"),
         "eps_ttm": Decimal("5"), "eps_ntm": Decimal("10"), "fcf_per_share_fmp": Decimal("10"),
-        "pe_industry_q1": Decimal("30"), "analyst_actions": [{"firm": "Baird", "date": "2026-11-06"}],
+        "pe_industry_median": Decimal("30"), "analyst_actions": [{"firm": "Baird", "date": "2026-11-06"}],
         "analyst_seen": {"k": "2026-11-18"}, "estimate_thin": ["forward_pe"],
         "shares_implied": Decimal("1000000")})
     stock = {"symbol": "G"}
     sc.backfill_from_latest([stock])
-    assert stock["eps_ttm"] == 5 and stock["pe_industry_q1"] == 30
+    assert stock["eps_ttm"] == 5 and stock["pe_industry_median"] == 30
     assert stock["analyst_actions"][0]["firm"] == "Baird"
     assert stock["estimate_thin"] == ["forward_pe"]
 

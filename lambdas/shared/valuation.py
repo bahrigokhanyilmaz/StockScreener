@@ -177,10 +177,10 @@ def recompute_valuation(inputs, price) -> dict:
     }
 
 
-def recheck_hard_filters(values, pe_industry_q1) -> list:
+def recheck_hard_filters(values, pe_industry_median) -> list:
     """
     Names of failed price-dependent hard filters (pe_ratio, peg_ratio, price_to_fcf),
-    mirroring screen_stock: None fails; P/E must be in (0, industry Q1) when Q1 is
+    mirroring screen_stock: None fails; P/E must be in (0, industry median) when the median is
     known, else <= 50; PEG <= 1.0; P/FCF <= 20.
     """
     values = values or {}
@@ -188,8 +188,8 @@ def recheck_hard_filters(values, pe_industry_q1) -> list:
     pe = values.get("pe_ratio")
     if pe is None:
         failed.append("pe_ratio")
-    elif pe_industry_q1 is not None:
-        if not (pe > 0 and pe < pe_industry_q1):
+    elif pe_industry_median is not None:
+        if not (pe > 0 and pe < pe_industry_median):
             failed.append("pe_ratio")
     elif not pe <= PE_DEFAULT_MAX:
         failed.append("pe_ratio")
