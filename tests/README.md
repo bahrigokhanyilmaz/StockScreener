@@ -19,7 +19,7 @@ Principle #14), the suite MUST pass before every deploy.
 ./scripts/run_tests.sh -m integration  # cross-step / DynamoDB tests
 ```
 
-Frontend only: `cd frontend && npm test` (Vitest, `frontend/src/__tests__/`: `utils/history.ts` logic and a `renderToString` safety test of `ScoreHistoryChart`). Install once with `cd frontend && npm install`.
+Frontend only: `cd frontend && npm test` (Vitest, `frontend/src/__tests__/`: `utils/history.ts`, `utils/signals.ts` (DIV, G▼, A▼, T▼, E▼), `utils/analyst.ts` formatters, and `renderToString` safety tests of `ScoreHistoryChart` and `SignalsCell`). Install once with `cd frontend && npm install`.
 
 ## Layout
 
@@ -46,8 +46,12 @@ Frontend only: `cd frontend && npm test` (Vitest, `frontend/src/__tests__/`: `ut
 | `test_guidance_persistence.py` | LATEST/SCORE# persistence, carry-forward regression, Decimal round trip, item size, tracking fields, unscored snippet, API + fetcher pass-through |
 | `test_article_storage.py` | Newest-10 relevant-first article storage; score still uses all articles |
 | `test_repair_provisional_bars.py` | Repair script: dry-run default (no writes), conditional `--apply`, key redaction, mark warning |
-| `test_data_integrity.py` | Audit invariants incl. provisional-bar, `price_as_of` and stale-bar checks |
-| `test/stock-screener.test.ts` (Jest) | CDK: one `AWS::Scheduler::Schedule` (5 PM America/New_York), no old Events rule |
+| `test_data_integrity.py` | Audit invariants incl. provisional-bar, `price_as_of` and stale-bar checks, `calc_version == 2`, forward P/E and target upside against `valuation_price`, target count, thin fields empty |
+| `test_api_analyst_passthrough.py` | Step 7 → DynamoDB → `/stocks` and `/stocks/{ticker}` return the analyst, EPS-revision and price-basis fields unchanged |
+| `test_analyst.py`, `test_valuation.py`, `test_contract_fmp.py` | Grades/targets parsing, thin rule, NTM EPS, CAGR, price basis; recorded FMP responses in `tests/fixtures/contracts/` replayed through the real functions |
+| `test_enrichment_runtime.py` | Step 3 rate limiter, workers, budgets, deferral, tracked refresh (virtual clock) |
+| `test_step7_valuation.py`, `test_score_adjustments.py`, `test_analyst_alerts.py` | Step 7 recompute and hard-filter re-check, analyst and EPS-revision adjustments, carry-forward, analyst alerts |
+| `test/stock-screener.test.ts` (Jest) | CDK: one `AWS::Scheduler::Schedule` (5 PM America/New_York), no old Events rule, Step 3 duration alarm at 800 s |
 
 ## How the tests import Lambdas
 

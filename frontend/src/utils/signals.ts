@@ -67,6 +67,50 @@ export function buildSignalSlots(
   ];
 }
 
-export function activeSignalCount(stock: Pick<Stock, 'news_price_divergence' | 'guidance_signal'>): number {
-  return buildSignalSlots(stock).filter(Boolean).length;
+export type AnalystSignal = { key: 'downgrade' | 'target_cut' | 'eps_cut'; label: 'A▼' | 'T▼' | 'E▼'; tooltip: string };
+const ANALYST_WINDOW_DAYS = 30;
+const TARGET_CUT_PCT = -10;
+const EPS_CUT_PCT = -3;
+function within(date: string, now: number): boolean {
+  return daysSince(date, now) <= ANALYST_WINDOW_DAYS;
+}
+/**
+ * Analyst signals, using the same windows and thresholds as the Step 7 score adjustment:
+ * a downgrade or a target cut (pct <= -10) in the last 30 days, and an FY1 EPS revision
+ * of -3% or lower (the lower of the 7-day and 30-day revision).
+ */
+export function buildAnalystSignals(
+  stock: Pick<Stock, 'analyst_actions' | 'analyst_target_changes' | 'eps_revision'>,
+  now: number = Date.now(),
+): AnalystSignal[] {
+  const out: AnalystSignal[] = [];
+  const downs = (stock.analyst_actions ?? []).filter(a => a.action === 'downgrade' && within(a.date, now));
+  if (downs.length) {
+    out.push({
+      key: 'downgrade', label: 'A▼',
+      tooltip: downs.map(a => `${a.firm}: ${a.from ?? '?'} → ${a.to ?? '?'} (${a.date})`).join('\n'),
+    });
+  }
+  const cuts = (stock.analyst_target_changes ?? []).filter(c => c.pct <= TARGET_CUT_PCT && within(c.date, now));
+  if (cuts.length) {
+    out.push({
+      key: 'target_cut', label: 'T▼',
+      tooltip: cuts.map(c => `${c.firm}: $${c.from_target} → $${c.to_target} (${c.pct.toFixed(1)}%, ${c.date})`).join('\n'),
+    });
+  }
+  const rev = stock.eps_revision;
+  const known = [rev?.fy1_7d, rev?.fy1_30d].filter((v): v is number => typeof v === 'number');
+  if (known.length && Math.min(...known) <= EPS_CUT_PCT) {
+    out.push({
+      key: 'eps_cut', label: 'E▼',
+      tooltip: `FY1 EPS estimate revised ${Math.min(...known).toFixed(2)}% (lower of 7-day and 30-day)`,
+    });
+  }
+  return out;
+}
+export function activeSignalCount(
+  stock: Pick<Stock, 'news_price_divergence' | 'guidance_signal' | 'analyst_actions' | 'analyst_target_changes' | 'eps_revision'>,
+  now: number = Date.now(),
+): number {
+  return buildSignalSlots(stock).filter(Boolean).length + buildAnalystSignals(stock, now).length;
 }

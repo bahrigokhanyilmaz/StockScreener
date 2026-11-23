@@ -122,6 +122,33 @@ def audit_tracked_stocks(latest_items, today=None, price_bars_by_symbol=None, no
             if abs(exp - peg) > 0.02:
                 flag(sym, "MED", f"PEG={peg} inconsistent with forward_pe/(lt*100)={exp}")
 
+        # --- CALC VERSION 2: one price basis, analyst and thin-coverage rules ---
+        if s.get("calc_version") != 2:
+            flag(sym, "MED", f"calc_version={s.get('calc_version')} (expected 2: row not rewritten by the new Step 7)")
+        vp = _f(s.get("valuation_price"))
+        if vp is None or vp <= 0:
+            flag(sym, "MED", "valuation_price missing (valuation not recomputed on the canonical price)")
+        else:
+            if price is not None and price > 0 and abs(vp - price) / price > 0.005:
+                flag(sym, "MED", f"valuation_price {vp} != price {price}")
+            eps_ntm = _f(s.get("eps_ntm"))
+            if fpe is not None and eps_ntm is not None and eps_ntm > 0:
+                exp_fpe = vp / eps_ntm
+                if abs(exp_fpe - fpe) / exp_fpe > 0.01:
+                    flag(sym, "MED", f"forward_pe={fpe} != valuation_price/eps_ntm={exp_fpe:.2f}")
+            target = _f(s.get("analyst_target_price")); upside = _f(s.get("target_price_upside"))
+            if target is not None and upside is not None:
+                exp_up = (target - vp) / vp
+                if abs(exp_up - upside) > 0.01:
+                    flag(sym, "MED", f"target_price_upside={upside} != (target-valuation_price)/valuation_price={exp_up:.4f}")
+        if s.get("analyst_target_price") is not None:
+            tc = _f(s.get("analyst_target_count"))
+            if tc is None or tc < 1:
+                flag(sym, "MED", f"analyst_target_price set but analyst_target_count={tc}")
+        for name in (s.get("estimate_thin") or []):
+            if s.get(name) is not None:
+                flag(sym, "HIGH", f"{name} is set but listed in estimate_thin (thin coverage must leave it empty)")
+
         # --- RECENCY / METADATA ---
         if lu:
             try:

@@ -27,6 +27,7 @@ def _valid_stock():
         "competition_score": 2, "first_tracked": "2026-09-09",
         "last_updated": "2026-09-15T20:00:00+00:00",
         "tracking_status": "ACTIVE",
+        "calc_version": 2, "valuation_price": 40.0, "valuation_as_of": "2026-09-14", "eps_ntm": 40.0 / 15.0,
     }
 
 
@@ -108,7 +109,7 @@ def test_odd_never_makes_valid_stock_dirty():
 @pytest.mark.unit
 def test_odd_divergent_trailing_vs_forward_pe():
     # 5x apart; keep PEG consistent (fpe 12 / lt 0.30 = 0.4) so only ODD fires.
-    s = _valid_stock(); s["pe_ratio"] = 60.0; s["forward_pe"] = 12.0; s["peg_ratio"] = 0.4
+    s = _valid_stock(); s["pe_ratio"] = 60.0; s["forward_pe"] = 12.0; s["peg_ratio"] = 0.4; s["eps_ntm"] = 40.0 / 12.0
     issues = audit.audit_tracked_stocks([s], today=TODAY)
     assert any("differ" in i["message"] for i in _odd(issues))
 
@@ -165,7 +166,7 @@ def test_odd_does_not_gate_exit_semantics():
     # An ODD-only issue list should not be treated as gating. Keep PEG consistent
     # with forward_pe/(lt*100) so only the divergent-P/E ODD fires.
     # forward_pe=12, lt=0.30 -> PEG should be 0.4.
-    s = _valid_stock(); s["pe_ratio"] = 60.0; s["forward_pe"] = 12.0; s["peg_ratio"] = 0.4
+    s = _valid_stock(); s["pe_ratio"] = 60.0; s["forward_pe"] = 12.0; s["peg_ratio"] = 0.4; s["eps_ntm"] = 40.0 / 12.0
     issues = audit.audit_tracked_stocks([s], today=TODAY)
     assert any("differ" in i["message"] for i in issues if i["severity"] == "ODD")
     gating = [i for i in issues if i["severity"] in ("HIGH", "MED")]
@@ -276,3 +277,77 @@ def test_stale_bars_flagged_odd():
     s["price_as_of"] = "2026-11-05"
     issues = _audit(s, [_bar(d) for d in ("2026-11-01", "2026-11-02", "2026-11-03", "2026-11-04", "2026-11-05")])
     assert any("stale" in m for m in _msgs(issues, "ODD"))
+
+
+# --- calc_version 2 / price-basis / analyst invariants (FEAT-005) ---
+def _amsgs(stock, sev=None):
+    issues = audit.audit_tracked_stocks([stock], today=TODAY)
+    return [i["message"] for i in issues if sev is None or i["severity"] == sev]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("version", [None, 1])
+def test_calc_version_must_be_2(version):
+    s = _valid_stock()
+    s["calc_version"] = version
+    assert any("calc_version" in m for m in _amsgs(s, "MED"))
+
+
+@pytest.mark.unit
+def test_missing_valuation_price_is_flagged():
+    s = _valid_stock()
+    del s["valuation_price"]
+    assert any("valuation_price" in m for m in _amsgs(s, "MED"))
+
+
+@pytest.mark.unit
+def test_forward_pe_must_match_valuation_price_over_eps_ntm():
+    s = _valid_stock()
+    s["forward_pe"] = 18.0                      # 40 / (40/15) = 15, 20% off
+    assert any("forward_pe" in m for m in _amsgs(s, "MED"))
+    s["forward_pe"] = 15.1                      # inside 1%
+    s["peg_ratio"] = round(15.1 / 30, 2)
+    assert not any("forward_pe" in m for m in _amsgs(s))
+
+
+@pytest.mark.unit
+def test_target_upside_must_match_target_and_valuation_price():
+    s = _valid_stock()
+    s.update(analyst_target_price=50.0, analyst_target_count=2, target_price_upside=0.25)
+    assert _amsgs(s) == []
+    s["target_price_upside"] = 0.40
+    assert any("target_price_upside" in m for m in _amsgs(s, "MED"))
+
+
+@pytest.mark.unit
+def test_target_needs_at_least_one_firm():
+    s = _valid_stock()
+    s.update(analyst_target_price=50.0, analyst_target_count=0, target_price_upside=0.25)
+    assert any("analyst_target_count" in m for m in _amsgs(s, "MED"))
+    s["analyst_target_count"] = None
+    assert any("analyst_target_count" in m for m in _amsgs(s, "MED"))
+
+
+@pytest.mark.unit
+def test_thin_field_must_be_empty():
+    s = _valid_stock()
+    s["estimate_thin"] = ["est_lt_growth"]
+    assert any("estimate_thin" in m for m in _amsgs(s, "HIGH"))
+    s["est_lt_growth"] = None
+    s["peg_ratio"] = None
+    assert not any("estimate_thin" in m for m in _amsgs(s))
+
+
+@pytest.mark.unit
+def test_thin_forward_pe_must_be_empty():
+    s = _valid_stock()
+    s["estimate_thin"] = ["forward_pe"]
+    assert any("forward_pe" in m and "estimate_thin" in m for m in _amsgs(s, "HIGH"))
+
+
+@pytest.mark.unit
+def test_valuation_price_must_equal_price():
+    s = _valid_stock()
+    s["valuation_price"] = 44.0
+    s["eps_ntm"] = 44.0 / 15.0
+    assert any("valuation_price" in m and "price" in m for m in _amsgs(s, "MED"))

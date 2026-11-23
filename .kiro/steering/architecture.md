@@ -94,15 +94,16 @@ Total: ~12-15 minutes per run.
 - **Stage C — Price-dependent filter on the ~500 passers:** Computes their P/E, PEG, P/FCF locally (Polygon price + EDGAR EPS/FCF). Applies: P/E < industry quartile, PEG < 1.0, P/FCF < 20. ~500 → ~30 pass.
 - **Stage D — FMP enrichment (only ~30 survivors):** For each:
   - `/stable/profile` → if stock doesn't exist in FMP: exclude (OTC ghost). If market cap < $150M: exclude (no analyst coverage).
-  - `/stable/ratios-ttm` → validated P/E, PEG, P/FCF, D/E, ICR, QR, Operating Margin (62 fields)
-  - `/stable/financial-growth` → EPS growth, revenue growth, 5Y net income growth
-  - `/stable/analyst-estimates` → forward EPS for next 3 years (→ forward P/E + forward LT growth CAGR)
-  - `/stable/price-target-summary` → analyst consensus price target
-  - `/stable/grades` → individual analyst Buy/Hold/Sell grades → recommendation score (1-5)
+  - `/stable/ratios-ttm` → D/E, ICR, QR, Operating Margin, per-share FCF and revenue (`fcf_per_share_fmp`, `revenue_per_share_fmp`), FMP P/E (display only, `pe_ratio_fmp`)
+  - `/stable/financial-growth` → fiscal-year EPS/revenue growth (`eps_growth_fy`, `revenue_growth_fy`, `growth_fy_period`). The filter values stay the EDGAR TTM growth; the FMP value is a fallback only when the EDGAR value is missing and the fiscal year ended within 400 days (`eps_growth_basis` / `revenue_growth_basis` = `ttm_edgar` or `fy:<date>`)
+  - `/stable/analyst-estimates` → all rows. Future rows are those dated after the New York date. A row counts for an estimate-derived hard filter only when `numAnalystsEps >= 2` (revenue: `numAnalystsRevenue >= 2`) and the value is positive; a thin field is None and listed in `estimate_thin` (Missing Data = FAIL). `eps_ntm` = w × FY1 + (1 - w) × FY2 with w = days to FY1 end / 365 (0 to 1); if FY2 is thin, FY1 alone when FY1 ends 180+ days out (`eps_ntm_basis` = `fy1`), else None. `est_lt_growth` = CAGR from the latest past fiscal-year consensus EPS (within 400 days, else FY1) to the furthest of the first 3 future rows that passes the thin rule (FY2 or later); years = days between period ends / 365.25. `est_lt_revenue_growth` follows the same endpoint rule on revenue. `fiveYNetIncomeGrowthPerShare` is never read
+  - `/stable/price-target-news?limit=50` → price targets. Only notes about this company are kept (symbol match, the title names no other ticker, and the own ticker in parentheses or the company core name appears). Window 90 days, newest row per firm, mean of those = `analyst_target_price`, `analyst_target_count` = firms. No firm in 90 days = None (a year average is stale and is not used). Per-firm change events (`analyst_target_changes`, pct in percent): cut at pct <= -10, raise at pct >= +10
+  - `/stable/grades` → FMP returns the full history, so nothing relies on a row limit. Window 365 days, newest grade per firm, `analyst_recommendation` = mean of mapped scores (strong buy 1, outperform/overweight 1.5, buy 2, hold-class 3, sell 4, strong sell 5), round 2. No firm in 12 months = None (the soft filter skips it and the Step 5 `has_analyst` gate excludes new passers). Also `analyst_grades` (newest per firm), `analyst_actions` (upgrade/downgrade/initiate in the last 90 days), `grades_unmapped` (grade strings not in the map)
   - `/stable/profile` → company description, logo, website, sector, industry
   - 6 API calls per stock with retry logic (3 retries, exponential backoff)
   - Runtime (gap 13): profile is called first (a stock FMP does not know, or under $150M market cap, costs 1 call, else 6). 6 worker threads share one 4 requests/second limiter (`RateLimiter`); measured sequential latency 0.42 s/call, so 350 candidates + 100 tracked stocks are about 2,700 calls, ~680 s. Budgets: candidates stop starting at 800 s, tracked refresh at 700 s; stocks not started are listed in metadata `fmp_deferred` and left out of Step 4 input. Alarm `stock-screener-step3-duration` at 800 s (Lambda timeout 900 s)
   - Tracked refresh (N1): ACTIVE/GRACE stocks that are not candidates are FMP-refreshed after the candidates and their enrichment fields (`ENRICHED_LATEST_FIELDS`) are written to LATEST. A failed FMP call never erases a stored value; a genuinely absent value (thin coverage, no targets) clears a stale one. Tested in `tests/test_enrichment_runtime.py` (virtual clock, no real waiting)
+  - Price basis: `screen_price` = FMP profile price (same moment as market cap) when positive, else the Polygon close; `screen_price_source` records which. `pe_ratio` = `screen_price` / EDGAR TTM EPS (`eps_ttm`), the same EPS basis as the industry quartile. P/FCF and P/S use the FMP per-share inputs on `screen_price`; a stock with no positive FMP FCF/share has no P/FCF and fails. The Stage C pre-filter still uses the Polygon close because it only decides which stocks get FMP calls
   - Output: ~25-30 stocks with complete enriched data
 - **Reasoning:** The price-dependent filter runs BEFORE FMP calls to minimize expensive API usage. 500 stocks × 6 FMP calls = 3,000 calls (too many). 30 stocks × 6 = 180 calls (fine). The local P/E/PEG/P/FCF computation using free Polygon+EDGAR data eliminates 94% of stocks at zero API cost.
 
@@ -131,12 +132,12 @@ Total: ~12-15 minutes per run.
 - Risk flags constrained to 8 values (fraud, SEC investigation, accounting, regulatory, lawsuit, revenue risk, management departure, product recall)
 - Prompt: earnings releases, transcripts and analyst rating/price-target notes are always relevant (short text = low confidence, not irrelevant). Negative anchors: guidance below consensus/lowered, margin compression, price target cut, downgrade, pull-forward. Company wires are promotional; consensus is judged ONLY if the text states it
 - Aggregate per stock (`calculate_aggregate_sentiment`): weight = confidence × recency × source. Recency half-life 4 days (floor 0.05, undated = 7 days old). Company wires (Business Wire, GlobeNewswire, PR Newswire, Accesswire) ×0.5 unless the article carries a risk flag. Same-event articles count once (`lambdas/shared/news_text.py`: exact normalized title at any date, or token Jaccard ≥ 0.75 within 2 days; higher confidence wins). Each article gets `analysis.counted`/`duplicate_of`. `sentiment_score = Σ(s·w)/Σw`, `confidence = Σ(w·c)/Σw`; also returns `scored_count` (counted relevant articles) and `article_count` (all analyzed)
-- **Earnings guidance extraction** (`sentiment-analyzer/guidance.py`): for stocks with `earnings_event` (from Step 5), ONE Bedrock call per event over the best long text (the longest earnings-titled description, up to 10,000 chars, so the transcript or full release) plus up to 8 analyst/guidance snippets cut to 500 chars, capped at 16,000 chars (about 4-5k tokens), `max_tokens` 700, temperature 0. Strict JSON: `guidance_vs_prior` (raised|maintained|narrowed|lowered|not_stated), `guidance_vs_consensus` (above|in_line|below|not_stated), `margin_outlook` and `demand_outlook` (up|flat|down|not_stated), `one_time_or_pull_forward_flag`, `analyst_actions` (max 8), `key_quotes_or_numbers` (max 3), `evidence_fields_present`, `verdict`, `confidence`. The parser coerces any component not listed in `evidence_fields_present` to `not_stated`, so the model cannot invent consensus; unparseable replies return None (no write, retried next run). Cap 12 calls per run (peak seen: 9 new events in one day), divergence-flagged stocks first, then newest event; the rest are deferred and retried (still inside the 7-day window). Idempotent by `event_key` (`SYMBOL:event_date`, stable via the stored `prior_guidance`); one re-extraction when the input grew by 2,000+ chars (the transcript usually lands a day after the release). Cost cap about $0.10/day (Bedrock price assumed, not verified)
+- **Earnings guidance extraction** (`sentiment-analyzer/guidance.py`): for stocks with `earnings_event` (from Step 5), ONE Bedrock call per event over the best long text (the longest earnings-titled description, up to 10,000 chars, so the transcript or full release) plus up to 8 analyst/guidance snippets cut to 500 chars, capped at 16,000 chars (about 4-5k tokens), `max_tokens` 700, temperature 0. Strict JSON: `guidance_vs_prior` (raised|maintained|narrowed|lowered|not_stated), `guidance_vs_consensus` (above|in_line|below|not_stated), `margin_outlook` and `demand_outlook` (up|flat|down|not_stated), `one_time_or_pull_forward_flag`, `analyst_actions` (max 8), `key_quotes_or_numbers` (max 3), `evidence_fields_present`, `verdict`, `confidence`. The parser coerces any component not listed in `evidence_fields_present` to `not_stated`, so the model cannot invent consensus; unparseable replies return None (no write, retried next run). Cap 12 calls per run (peak seen: 9 new events in one day), divergence-flagged stocks first, then newest event; the rest are deferred and retried (still inside the 7-day window). Idempotent by `event_key` (`SYMBOL:event_date`, stable via the stored `prior_guidance`); one re-extraction when the input grew by 2,000+ chars (the transcript usually lands a day after the release). Cost cap about $0.10/day (Bedrock price NOT CHECKED)
 - **Competition assessment:** One additional Claude call per stock after all articles analyzed. Receives HHI score + article summaries, returns adjusted competition_score (clamped to an integer 1-5; a non-numeric reply falls back to the HHI score) + reasoning.
 - **Reasoning:** AI reads every article and produces structured sentiment. Humans can't read 200 articles daily. Claude identifies specific risk categories that feed into the scoring penalty system. Competition assessment leverages Claude's broad knowledge of market dynamics to adjust the quantitative HHI score.
 
 **Step 7 — Score Calculator** (~1-2 minutes)
-- Investability = (0.6 × fundamental_score) + (0.25 × sentiment_normalized) + (0.15 × competition_normalized) + risk_penalties
+- Investability = (0.6 × fundamental_score) + (0.25 × sentiment_normalized) + (0.15 × competition_normalized) + risk_penalties + guidance_penalty + analyst_adjustment + eps_revision_adjustment + rev_accel_bonus (see Investability Score Formula)
 - Fetches 30-day OHLCV price history from FMP `/stable/historical-price-eod/full` (1s pacing)
 - Fetches company descriptions from FMP `/stable/profile` (fallback if not already present)
 - Manages risk flag ledger (time-decay for one-time events, persistence for uncertain events)
@@ -145,78 +146,29 @@ Total: ~12-15 minutes per run.
 - ARTICLES stores the 10 best articles (`select_articles_to_store`: scored first, newest first, then the rest; output newest first) with `scored` and `duplicate_of`. The stock score uses ALL articles (computed in Step 6)
 - **Guidance penalty** (`guidance_penalty.py`): `penalty = -min(15, points) × confidence × decay` only when `guidance_signal.verdict == "negative"`. Points: guidance lowered vs prior 6, below consensus 5, margin down 4, demand down 3, pull-forward/one-time 2. `decay = max(0, 1 - days since event_date / 30)`. Negative only (no bonus), a separate term so the positive recaps of the same release cannot dilute it. HLIO example (5+4+2 = 11 points, confidence 0.8): -8.8 on day 0, -4.4 on day 15, 0 from day 30. `LATEST` is a whole-item put, so `_carry_forward_guidance` copies the stored `guidance_signal` forward while it is inside the 30-day window. `guidance_signal` is written to `LATEST` every run and to `SCORE#{date}` only on the extraction day. Advisory fields `score_breakdown.guidance_penalty`/`guidance_detail` go to the S3 output only
 - **News-vs-price divergence** (`price_signals.news_price_divergence`, advisory, never gates or scores): reads the stored final bars after the backfill. Flags when `sentiment_score > 0.3` and a 3-session return ≤ -10% (strong) or ≤ -7% with volume ≥ 2× the prior-20-bar mean (mild), looking back over the last 5 rolling windows (HLIO stayed lit 8 sessions). Written to `LATEST.news_price_divergence` only when flagged, so absence clears it
+- **Order inside the handler:** backfill from LATEST → carry guidance → ledgers → descriptions → SIC → price-history backfill → `recompute_valuation_fields` → `stamp_first_seen` → `attach_eps_revision` → `calculate_investability_score` (single call site) → divergence → persist. Scoring runs after the canonical price exists.
+- **Valuation recompute** (`shared/valuation.py`): P/E (price / `eps_ttm`), forward P/E (price / `eps_ntm`), PEG (forward P/E / (`est_lt_growth` × 100)), P/FCF, P/S and `target_price_upside` ((target - price) / price) are recomputed from the stored inputs on the newest final bar close (`valuation_price`, `valuation_as_of`). The P/E (vs `pe_industry_q1`), PEG <= 1.0 and P/FCF < 20 hard filters are re-evaluated with the same rules as Step 4 (`recheck_hard_filters`, tested equal to `screen_stock`). A stock that now fails gets `passes_screen` False (GRACE) and `valuation_failed` names the filters. A legacy item with none of the Step 3 inputs is left unchanged and has no `valuation_price`
+- **Analyst events** (`shared/analyst.py`): `first_seen` stamps live in `LATEST.analyst_seen` ({`firm|date|to`: date}) because Step 3 rewrites `analyst_actions` without them. The first run with no `analyst_seen` stamps the event date, so rollout sends no alert burst
+- **EPS revision** (`shared/estimates.py`): from the `SCORE#` `estimates` snapshots, baseline = newest snapshot dated on or before today-7 / today-30, periods matched by fiscal period end. Stored on LATEST as `eps_revision` {fy1_7d, fy2_7d, fy1_30d, fy2_30d, base_7d_date, base_30d_date, new_cut} (percent). Computed only when today's snapshot was fetched today (New York date)
+- `calc_version` = 2 is written on every LATEST. Step 3 fields are carried forward from LATEST when a stock's FMP calls failed (`CARRIED_LATEST_FIELDS`)
 - Computes portfolio signals (green/yellow/red) for owned stocks
 - **Reasoning:** Single step that combines fundamental + sentiment + competition into one actionable score, persists everything for the dashboard, and maintains the risk lifecycle.
 
 **Step 8 — Alert Checker** (instant)
 - Detects: new passers, dropped stocks, sentiment crashes, risk flags, grace expiry
 - ACTIVE → GRACE (30 days) → removed (full cleanup)
+- Analyst alerts (`check_analyst_alerts`): `analyst_downgrade` (medium; high when 2+ downgrades have `first_seen` in the last 7 days), `target_cut` (medium, cut event first seen today), `eps_revision_cut` (medium, `eps_revision.new_cut`)
 - Sends email via SNS if thresholds breached
 - **Reasoning:** Lifecycle management ensures stale stocks don't persist forever. Alerts notify the user of material changes between dashboard visits.
-- Stage 2: Local P/E calculation + industry-relative pre-filter:
-  - P/E = Polygon Price ÷ EDGAR TTM EPS (for all pre-screen passers)
-  - Loads Step 1 full universe from S3 to compute P/E for all 4,500+ stocks
-  - Computes 25th percentile P/E per SEC SIC industry (98 industries)
-  - Sanity filter: excludes P/E < 1, EPS > revenue/share, P/E > 500 from quartile computation
-  - Stock passes if its P/E < its industry's lower quartile
-  - Also requires PEG < 1.0 and P/FCF < 20 (locally computed)
-- Stage 3: Finnhub for survivors (~5-45 stocks, 3 calls each):
-  - `/stock/metric?metric=all` → `peNormalizedAnnual` overrides EDGAR P/E (strips one-time items), Forward P/E, Est. LT Growth
-  - `/stock/recommendation` → Analyst consensus (1-5 scale)
-  - `/stock/profile2` → Logo, weburl, industry
-- Pacing: 3s between stocks (safe under 60 calls/min)
-- Output: S3 `step3_enriched_*.json`
-
-**Step 4 — Full Screen** (instant)
-- Applies ALL 12 active filters (2 deferred)
-- **Missing data = FAIL** (strict: if Finnhub didn't return Forward P/E, stock fails)
-- Deferred (skipped without penalty): `target_price_upside`, `institutional_transactions`
-- Skipped: `sentiment_score` (calculated later in Step 6)
-- ~69 enriched → ~6 pass
-- Output: S3 `step4_fullscreen_*.json`
-
-**Step 5 — News Fetch** (~40 seconds for 6 stocks)
-- TickerTick API: 10 articles per stock, 6.5s rate limit pacing
-- Sources: Reuters, WSJ, CNBC, SEC filings, etc.
-- Output: S3 `step5_news_*.json`
-
-**Step 6 — Sentiment Analysis** (~5 minutes)
-- Amazon Bedrock Claude Haiku 4.5 (`us.anthropic.claude-haiku-4-5-20251001-v1:0`)
-- Per article: relevance (0-1), sentiment (-1 to +1), confidence (0-1), risk_flags, summary
-- Aggregate per stock: confidence-weighted average sentiment
-- Cost: ~$0.12/day for ~60 articles
-- Output: S3 `step6_sentiment_*.json`
-
-**Step 7 — Score Calculator** (~2-3 minutes)
-- Loads existing risk flag ledgers from DynamoDB (for lifecycle management)
-- Investability formula: `(0.6 × fundamental) + (0.25 × sentiment_normalized) + (0.15 × competition_normalized) + risk_penalties`
-- Sentiment normalized: `50 + (raw × 50 × confidence)` — maps to 0-100
-- Risk flag ledger: merges new flags from sentiment with existing, applies time-decay
-- Fetches company descriptions from Polygon `/v3/reference/tickers/{ticker}` (12s pacing)
-- Enriches stocks with `sic_industry` from S3 industry map
-- Backfills 30-day price history from Polygon `/v2/aggs/ticker/{ticker}/range/1/day/` (12s pacing)
-- Persists ALL to DynamoDB: LATEST, SCORE#date, TRACKING, PRICE_HISTORY#
-- Output: S3 `step7_scores_*.json`
-
-**Step 8 — Alert Checker** (instant)
-- Detects: new passers, dropped stocks, sentiment crashes, risk flags, grace expiry
-- Updates tracking lifecycle: ACTIVE → GRACE (90-day) → dropped
-- Sends email via SNS if thresholds breached
-- Output: S3 `step8_alerts_*.json`
-
 ### Data Sources & Rate Limits
 
 | Source | What | Rate Limit | Status |
 |--------|------|-----------|--------|
 | SEC EDGAR Frames API | Bulk fundamentals (5,097 companies) | Unlimited | ACTIVE |
 | Polygon.io Grouped Daily | ALL US stock prices in 1 call | 5 req/min | ACTIVE |
-| Polygon.io Ticker Details | Company descriptions | 5 req/min | ACTIVE |
-| Finnhub /stock/metric | Forward P/E, LT Growth | 60 req/min | ACTIVE |
-| Finnhub /stock/recommendation | Analyst consensus | 60 req/min | ACTIVE |
-| Finnhub /stock/profile2 | Logo, weburl, industry | 60 req/min | ACTIVE |
+| FMP /stable (profile, ratios-ttm, financial-growth, analyst-estimates, price-target-news, grades, historical-price-eod/full, news/stock) | Enrichment, analyst data, price bars, news | Step 3 limiter 4 req/s (chosen value; the FMP plan limit is NOT CHECKED) | ACTIVE |
 | TickerTick | News articles (earnings/divergence/under-covered stocks, max 45 calls/run) | 10 req/min | ACTIVE |
 | Bedrock Claude Haiku 4.5 | Sentiment analysis | Pay per token | ACTIVE |
-| FMP | — | — | INACTIVE (bandwidth exhausted) |
 | Alpha Vantage | — | — | INACTIVE (25/day too few) |
 | Twelve Data | — | — | INACTIVE (replaced by Polygon) |
 
@@ -249,8 +201,7 @@ Total: ~12-15 minutes per run.
 | Service | SSM Path | Status |
 |---------|----------|--------|
 | Polygon.io | /stock-screener/polygon-api-key | ACTIVE |
-| Finnhub | /stock-screener/finnhub-api-key | ACTIVE |
-| FMP | /stock-screener/fmp-api-key | INACTIVE |
+| FMP | /stock-screener/fmp-api-key | ACTIVE |
 | Alpha Vantage | /stock-screener/alpha-vantage-api-key | INACTIVE |
 | Twelve Data | /stock-screener/twelve-data-api-key | INACTIVE |
 
@@ -268,14 +219,15 @@ Total: ~12-15 minutes per run.
 
 **GSI**: `tracking-status-index` (PK: tracking_status, SK: last_updated, projection: ALL)
 
-**LATEST item fields**: symbol, company_name, company_description, logo, weburl, sector, industry, sic_industry, price, market_cap, investability_score, fundamental_score, sentiment_score, sentiment_confidence, sentiment_scored_count, sentiment_article_count, guidance_signal (map: the guidance_* components, verdict, confidence, analyst_actions, key_quotes_or_numbers, evidence_fields_present, event_key/event_date, extracted_at/extracted_on, extraction_count, input_chars, input_titles, model; about 1.5-2.5 KB; kept 30 days after the event), news_price_divergence (only when flagged: flag/tier/return_3d/return_1d/volume_ratio/sentiment/as_of/trigger_date; returns are fractions), hhi_score, competition_score, competition_reasoning, risk_flags (ledger: list of objects with flag/first_seen/last_seen/days_active), passes_screen, tracking_status, pe_ratio, forward_pe, peg_ratio, price_to_fcf, debt_to_equity, quick_ratio, interest_coverage_ratio, operating_margin, eps_growth_yoy, revenue_growth_yoy, est_lt_growth, analyst_recommendation, analyst_target_price, target_price_upside, institutional_transactions, last_updated
+**LATEST item fields**: symbol, company_name, company_description, logo, weburl, sector, industry, sic_industry, price, market_cap, investability_score, fundamental_score, sentiment_score, sentiment_confidence, sentiment_scored_count, sentiment_article_count, guidance_signal (map: the guidance_* components, verdict, confidence, analyst_actions, key_quotes_or_numbers, evidence_fields_present, event_key/event_date, extracted_at/extracted_on, extraction_count, input_chars, input_titles, model; about 1.5-2.5 KB; kept 30 days after the event), news_price_divergence (only when flagged: flag/tier/return_3d/return_1d/volume_ratio/sentiment/as_of/trigger_date; returns are fractions), hhi_score, competition_score, competition_reasoning, risk_flags (ledger: list of objects with flag/first_seen/last_seen/days_active), passes_screen, tracking_status, pe_ratio, forward_pe, peg_ratio, price_to_fcf, debt_to_equity, quick_ratio, interest_coverage_ratio, operating_margin, eps_growth_yoy, revenue_growth_yoy, est_lt_growth, analyst_recommendation, analyst_target_price, target_price_upside, institutional_transactions, last_updated.
+**Calc-version-2 LATEST fields** (Step 3 writes, Step 7 carries and recomputes): `calc_version` (2), `eps_ttm`, `eps_ntm`, `eps_ntm_basis` (blend|fy1), `pe_ratio_fmp` (display only), `pe_industry_q1` (see decisions log: holds the industry median), `fcf_per_share_fmp`, `revenue_per_share_fmp`, `screen_price`, `screen_price_source`, `valuation_price`, `valuation_as_of`, `valuation_failed`, `estimate_thin`, `eps_growth_fy`, `revenue_growth_fy`, `growth_fy_period`, `eps_growth_basis`, `revenue_growth_basis`, `analyst_firm_count`, `analyst_grades`, `analyst_actions`, `grades_unmapped`, `analyst_target_count`, `analyst_targets`, `analyst_target_changes`, `analyst_seen`, `eps_revision`, `shares_implied`, `estimates`. `SCORE#{date}` also keeps `analyst_recommendation`, `analyst_target_price`, `target_price_upside`, `forward_pe`, `analyst_actions`, `analyst_target_changes`, `eps_revision`, `valuation_price`.
 
 ### API Endpoints
 
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | /stocks | All tracked stocks with latest scores (sorted by investability) |
-| GET | /stocks/{ticker} | Full stock detail (profile + fundamentals + sentiment) |
+| GET | /stocks/{ticker} | Full stock detail (profile + fundamentals + sentiment). Returns the LATEST item as stored, so every field above reaches the UI untouched (`tests/test_api_analyst_passthrough.py`) |
 | GET | /stocks/{ticker}/history | Score history time series (for trend charts) |
 | GET | /stocks/{ticker}/prices | 30-day OHLCV price bars (for sparkline + trend) |
 | GET | /stocks/{ticker}/news | Live news from TickerTick |
@@ -294,14 +246,14 @@ Layout: Filters (collapsible top bar) → 2-column (table + detail panel)
 
 Components:
 - `App.tsx` — Layout, filter sliders at top, fetches trends for all stocks on load
-- `StockTable.tsx` — All metrics + 30d trend column + risk badges (Risk column holds only risk-flag badges) + ICR override badge + a separate `Signals` column right after Risk (sortable by active-signal count; one left-aligned row, DIV then G▼, so every badge starts at the column's left edge; `SignalsCell.tsx`, `buildSignalSlots` in `utils/signals.ts`) holding the `DIV` badge (price-vs-news divergence, red strong / amber mild, tooltip "Price fell X% in 3 days while news is positive: check why") + `G▼` marker (negative earnings guidance, tooltip lists the components). One row per stock. Extra columns: "Since Mark" (live % since manual mark), "Track" (☆/★ mark toggle), "Trade" (Buy / ✕ remove). NEW stocks (first tracked today) float to top.
+- `StockTable.tsx` — `Target $` column (value and firm count, e.g. `$77.50 (2)`, `thin` badge when `analyst_target_count` is 1 or `estimate_thin` is non-empty, tooltip with `valuation_as_of`; sorts by value). Signals column also shows A▼ (downgrade, 30 days), T▼ (target cut of 10%+, 30 days), E▼ (FY1 EPS revision of -3% or lower). All metrics + 30d trend column + risk badges (Risk column holds only risk-flag badges) + ICR override badge + a separate `Signals` column right after Risk (sortable by active-signal count; one left-aligned row, DIV then G▼, so every badge starts at the column's left edge; `SignalsCell.tsx`, `buildSignalSlots` in `utils/signals.ts`) holding the `DIV` badge (price-vs-news divergence, red strong / amber mild, tooltip "Price fell X% in 3 days while news is positive: check why") + `G▼` marker (negative earnings guidance, tooltip lists the components). One row per stock. Extra columns: "Since Mark" (live % since manual mark), "Track" (☆/★ mark toggle), "Trade" (Buy / ✕ remove). NEW stocks (first tracked today) float to top.
 - `TrackHistory.tsx` — Closed manual-tracking stints, grouped by stock. Top row per stock (stint count + avg % change), expandable to a nested table of individual mark→unmark stints. Hidden when no history exists.
 - `StockDetail.tsx` — Two tabs:
-  - Overview: Company profile, score cards (sentiment card shows "scored n of m articles" and confidence), sparkline chart, divergence banner, Guidance block (components, analyst actions, quotes, event date, age), risk flags (with ledger metadata), news (unscored articles greyed with a "not scored" tag and the raw snippet instead of the model summary, per-article confidence, grey 0 badge for a genuinely scored 0)
+  - Overview: Analysts block (valuation price and date, EPS/revenue growth basis, newest grade per firm, 90-day actions, target and target changes, thin fields, EPS revisions 7d/30d, "No analyst rating in the last 12 months" when None; `utils/analyst.ts`), Company profile, score cards (sentiment card shows "scored n of m articles" and confidence), sparkline chart, divergence banner, Guidance block (components, analyst actions, quotes, event date, age), risk flags (with ledger metadata), news (unscored articles greyed with a "not scored" tag and the raw snippet instead of the model summary, per-article confidence, grey 0 badge for a genuinely scored 0)
   - Metrics Guide: Industry comparison (real medians from SEC SIC data), scoring methodology, metric definitions with interpretation
 - `ScoreHistoryChart.tsx` — Score history as one responsive SVG (viewBox 340x80, bar width = W/n, 1px gap, no min-width, so it cannot overflow). Range buttons 30D/90D/1Y/All by calendar span from the newest snapshot (a button that repeats a shorter range is hidden); windows over 120 points show the last snapshot per ISO week. Heading `Score History (N snapshots, since DATE)`; date labels at first/middle/last; `<title>` tooltip per bar. Logic in `utils/history.ts`
 - `FilterSliders.tsx` — Client-side re-filtering with D/E override note ("or ICR > 3.0x")
-- `MetricsGuide.tsx` — Industry averages (fetched from API), metric definitions, scoring formulas explained
+- `MetricsGuide.tsx` — Industry averages (fetched from API), metric definitions with exact formulas, scoring formulas (analyst and EPS-revision caps), analyst data rules, price basis
 - `utils/signals.ts` — divergence message, guidance lines/tooltip, `isArticleScored` (legacy items without `scored` fall back to `relevant`)
 - `utils/trends.ts` — calculateTrend: changePercent, consecutiveDown/Up, isFalling/isStabilizing/isRecovering
 
@@ -312,9 +264,9 @@ Source of truth: `shared/config/screener-filters.json`
 **Hard Filters (8 total, ~100% EDGAR+Polygon coverage):**
 | Filter | Type | Threshold | Data Format | Source |
 |--------|------|---------|-------------|--------|
-| pe_ratio | max | Industry lower quartile (25th pctile) | ratio | Local (Polygon ÷ EDGAR TTM EPS) |
-| peg_ratio | max | 1.0 | ratio | FORWARD PEG = forward_pe ÷ (est_lt_growth × 100). Both sides forward-looking. None (fails) if no positive forward P/E or forward growth |
-| price_to_fcf | max | 20 | ratio | Local (Polygon ÷ EDGAR TTM FCF) |
+| pe_ratio | max | Industry lower quartile (25th pctile) | ratio | `screen_price` ÷ EDGAR TTM EPS (`eps_ttm`); Step 7 re-checks it on the canonical bar close. The threshold held in `pe_industry_q1` is the industry median (see decisions log) |
+| peg_ratio | max | 1.0 | ratio | FORWARD PEG = forward_pe ÷ (est_lt_growth × 100). Both sides forward-looking. None (fails) if no positive forward P/E or forward growth, including when thin coverage (under 2 analysts) emptied either input |
+| price_to_fcf | max | 20 | ratio | `screen_price` ÷ FMP free cash flow per share (TTM); missing or <= 0 fails. Re-checked in Step 7 |
 | debt_to_equity | max | 1.0 (or ICR > 3.0) | ratio | EDGAR: (Liabilities - LiabilitiesCurrent) / Equity |
 | quick_ratio | min | 1.0 | ratio | EDGAR |
 | operating_margin | min | 0% | percent_as_decimal | EDGAR: OperatingIncomeLoss / Revenue |
@@ -323,25 +275,34 @@ Source of truth: `shared/config/screener-filters.json`
 
 **Note on revenue growth:** As of the forward-revenue-growth swap, the hard filter is `est_lt_revenue_growth` (forward-looking analyst revenue CAGR), NOT trailing `revenue_growth_yoy`. Trailing `revenue_growth_yoy` is still computed from EDGAR and stored on the stock (used for the operating-margin override "rev growth > 20%" and displayed on the dashboard), but it is no longer a pass/fail filter. Rationale: a value investor cares whether the business is expected to keep growing, not just whether it grew last year. Missing forward estimate = FAIL (can't invest on absent forward data).
 
-**Soft Filters (applied if data exists, skipped if Finnhub has no coverage):**
+**Soft Filters (applied if data exists, skipped when FMP has no qualifying value):**
 | Filter | Type | Threshold | Source |
 |--------|------|---------|--------|
-| est_lt_growth | min | 0% | Finnhub |
-| analyst_recommendation | max | 3.0 | Finnhub |
+| est_lt_growth | min | 0% | FMP analyst-estimates (2+ analysts) |
+| analyst_recommendation | max | 3.0 | FMP grades (newest grade per firm, 12 months) |
 
 **Deferred (no free data source):**
 | Filter | Reason |
 |--------|--------|
-| target_price_upside | Finnhub returns empty on free tier |
+| target_price_upside | Computed in Step 7 and displayed; the threshold filter stays deferred |
 | institutional_transactions | No reliable free source |
 | sentiment_score | Applied post-scoring in Step 6/7, not in screen |
 
 ### Investability Score Formula
 
 ```
-investability = (0.6 × fundamental_score) + (0.25 × sentiment_normalized) + (0.15 × competition_normalized) + risk_penalties + guidance_penalty + rev_accel_bonus
+investability = (0.6 × fundamental_score) + (0.25 × sentiment_normalized) + (0.15 × competition_normalized) + risk_penalties + guidance_penalty + analyst_adjustment + eps_revision_adjustment + rev_accel_bonus
 
 guidance_penalty: 0 to -15, see Step 7 (negative earnings-guidance verdict only, × confidence × 30-day decay). Never positive.
+
+analyst_adjustment: [-8, +3]. Events in the last 30 days, each scaled by decay d = max(0, 1 - age_days / 30):
+  downgrade -2.0 × d each (downgrades total >= -6); upgrade +1.0 × d each (upgrades total <= +3);
+  target cut (pct <= -10) -1.5 × d each (cuts total >= -3); target raise (pct >= +10) +0.5 × d each (raises total <= +1).
+  Total clamped to [-8, +3]. Example: a downgrade 14 days old = -2 × (1 - 14/30) = -1.07.
+
+eps_revision_adjustment: [-5, +2]. r = min(fy1_7d, fy1_30d) (None ignored).
+  r <= -3 -> max(-5, r / 2) (-10% gives -5); else fy1_30d >= 5 -> min(+2, fy1_30d / 5); else 0.
+  Needs 2+ FY1 analysts in both snapshots, else None and no adjustment. Example: -1.96% -> 0.
 
 rev_accel_bonus: +5 flat when revenue_accel_underpriced flag is set (fwd rev growth > trailing AND P/S < industry median). Clamped into [0,100].
 
@@ -498,12 +459,11 @@ Architecture:
 | Forward revenue growth filter (swap) | Replaced trailing `revenue_growth_yoy` hard filter with `est_lt_revenue_growth` (forward analyst revenue CAGR). Value investing cares about expected future growth, not just last year. Removed from Step 2 (no FMP data yet), applied strictly in Step 4 (missing = FAIL). Trailing rev growth still computed/stored for op-margin override + display |
 | EDGAR over FMP/yfinance for bulk | EDGAR Frames API: ~10 calls for 5,097 companies. FMP bandwidth-limited, yfinance blocked from Lambda |
 | Polygon Grouped Daily for prices | 1 call = 12,000+ stock prices. Replaced Twelve Data (8/min too slow) |
-| Finnhub for analyst data | Forward P/E, LT Growth, Analyst Recommendation. 60/min free tier |
-| Polygon for company descriptions | Finnhub profile2 free tier doesn't include descriptions. Polygon does |
-| Polygon for 30-day price history | Per-stock OHLCV bars for trend detection. 5/min, only for ~6 final stocks |
-| Deferred institutional_transactions | No reliable free source. Finnhub `/stock/institutional-ownership` returns access denied |
-| Deferred target_price_upside | Finnhub `/stock/price-target` returns empty on free tier |
-| Local growth/FCF computation | EPS growth from EDGAR (CY2025-CY2024). Gives ~100% coverage vs 36-47% from Finnhub |
+| Finnhub removed | Early builds used Finnhub for analyst data and profiles. No Lambda calls it now: FMP supplies analyst data. Kept as history only |
+| FMP profile for company descriptions | Step 7 reads `/stable/profile` (verified in code); replaced the earlier Polygon ticker-details call |
+| FMP for 30-day price history | Per-stock OHLCV bars from `/stable/historical-price-eod/full`; replaced the earlier Polygon per-stock call |
+| Deferred institutional_transactions | No reliable free source |
+| Local growth/FCF computation | EPS growth from EDGAR (CY2025-CY2024). Gives ~100% coverage |
 | Missing data = FAIL in full screen | Conservative: if data unavailable, stock doesn't qualify |
 | D/E override by ICR | Company with D/E > 1.0 passes if Interest Coverage > 3.0 (can service debt) |
 | Static industry map in S3 | SEC SIC codes for 9,075 tickers. One-time build, never changes. No API calls per run |
@@ -525,13 +485,11 @@ Architecture:
 | P/E is industry-relative (lower quartile) | Computed from full universe (98 industries). Tech SIC (35xx, 36xx, 737x) uses 50th percentile; non-tech uses 25th |
 | P/E quartile 3-digit SIC fallback | Thin 4-digit SIC industries (<5 valid-P/E peers, e.g. QCOM's 3663) fall back to the 3-digit group median (366). Stops at 3 digits — 2-digit is too broad to be a real peer set. Blank if 3-digit still thin. pe_source field records which level was used |
 | Revenue-acceleration-underpriced flag (▲REV) | Advisory badge (display-only, never gates). Flags when forward revenue growth > trailing revenue growth AND P/S < industry-median P/S — accelerating top line not yet priced in. Uses P/S not EV/Sales because EV components (debt/cash) aren't available universe-wide; the debt blind-spot is bounded by the D/E<1 filter. P/S computed in the same universe loop as P/E (price ÷ revenue_per_share); industry-median P/S reuses the SIC + 3-digit-fallback machinery. Earnings-free by design (revenue less distorted by one-time items). Fields: price_to_sales, revenue_accel_underpriced |
-| Soft filters for Finnhub-dependent metrics | forward_pe, est_lt_growth, analyst_recommendation: skip if absent, apply if present |
+| Soft filters for coverage-dependent metrics | est_lt_growth, analyst_recommendation: skip if absent, apply if present |
 | Polygon T-2 for price date | Free tier requires completed trading day; always go back 2 days |
-| Finnhub peNormalizedAnnual for P/E | epsTTM still includes one-time items; peNormalized strips them. Prevents VISN/RIGL-type artifacts |
 | Revenue TTM: require all 4 quarters or use derivation | Partial sums (3 of 4 quarters) produce wrong growth; must be all-or-nothing |
 | P/E quartile sanity: exclude P/E<1, EPS>revenue/share | One-time gains create impossible P/E values that pollute industry distributions |
-| Finnhub peNormalizedAnnual for P/E | epsTTM still includes one-time items; peNormalized strips them |
-| Forward EPS growth override | Trailing negative + Finnhub forward positive = pass (matches Finviz) |
+| Forward EPS growth override | Trailing negative + forward analyst growth positive = pass (matches Finviz) |
 | Interest expense multi-tag (3 tags) | InterestExpense + InterestAndDebtExpense + InterestPaidNet → ~3,400 coverage |
 | D/E override consistent at all 3 stages | Pre-screen, enrichment pre-filter, and full screen all use same rule |
 | GRACE stocks refreshed daily | News-fetcher reads GRACE from DynamoDB, includes in pipeline. No stale data. |
@@ -575,6 +533,11 @@ Architecture:
 | Company wires weigh 0.5 | Business Wire/GlobeNewswire/PR Newswire/Accesswire are issuer-written. Exempt when the article carries a risk flag (adverse disclosures are not promotional) |
 | Guidance extraction + separate penalty | HLIO's guide below consensus, margin down and pull-forward appeared only in long texts the per-article scorer never read, and 3 of 4 relevant HLIO articles were positive recaps, so any sentiment adjustment would be diluted. One capped Bedrock call per earnings event over the transcript/release returns an evidence-gated signal; a negative verdict subtracts up to 15 points × confidence × 30-day decay. Cap 12 calls/run, idempotent by event key, one re-read when the text grows 2,000+ chars. Asymmetric by design: no bonus for good guidance. Components the text does not state are `not_stated`, so the model cannot invent consensus |
 | Unscored articles keep a raw snippet | The model summary of an irrelevant/duplicate article can describe the wrong thing, so Step 7 stores a 240-char raw snippet and the UI labels the article "not scored" instead of showing the summary |
+| calc_version 2 rollout | Step 7 writes `calc_version: 2` on every LATEST. Step 3 refreshes every tracked stock and Step 7 rewrites every tracked LATEST, so the first full pipeline run after deploy puts every row on the new basis and the scores of every stock change on that run. Order: deploy, `scripts/backfill_guidance.py --apply`, one pipeline run on a trading day after 17:00 ET (`scripts/trigger_pipeline.py`), then `scripts/audit_data_integrity.py`. Until that run the audit reports calc_version / valuation_price as MED |
+| Thin estimates cannot pass hard filters | 74 of 347 enriched stocks had a single FY1 analyst in the audit. An estimate-derived field needs 2+ analysts, otherwise it is None (Missing Data = FAIL) and `estimate_thin` lists it. Those stocks leave the screen; stated as intended |
+| Analyst data windows | Grades: newest per firm in 365 days. Targets: newest per firm in 90 days from `price-target-news`, own-company notes only. No target in 90 days = None, never a year average. Score adjustment events use a 30-day linear decay |
+| One valuation price | Step 3 screens on the FMP profile price; Step 7 recomputes every price-dependent metric on the newest final bar close and re-checks P/E, PEG, P/FCF. FMP ratios-ttm mixed prices (P/E at 42.14, P/FCF and P/S at 41.79 for HLIO), so only per-share inputs are used |
+| Newly found gaps N1-N4 | N1: Step 3 never refreshed tracked GRACE/non-candidate stocks, so analyst and estimate fields stayed frozen (fixed). N2: ratios-ttm mixed prices (fixed by the Step 7 recompute). N3: the Step 5 `has_analyst` gate relied on the all-history recommendation, so nearly any stock with old grades passed (fixed with the 12-month window). N4: the TickerTick 14-day cutoff discarded earnings coverage still inside the 30-day penalty window (fixed). Open: `pe_industry_q1` holds the industry median while docs and UI say lower quartile (code verified; filter not changed); Step 4 screens on `screen_price` while Step 7 re-checks on the bar close, so a stock can pass Step 4 and be demoted in Step 7 (frequency NOT measured) |
 | Hollow growth exclusion | Exclude stocks where Forward P/E < Trailing P/E AND LT Growth ≤ 0. Near-term earnings improving but long-term outlook negative = value trap (cost-cutting, not real growth) |
 
 ### Build Progress
@@ -582,14 +545,14 @@ Architecture:
 | Phase | Status |
 |-------|--------|
 | EDGAR fundamentals pipeline | COMPLETE |
-| Polygon prices + Finnhub enrichment | COMPLETE |
+| Polygon prices + FMP enrichment | COMPLETE |
 | Two-pass screening (pre + full) | COMPLETE |
 | News + Sentiment (TickerTick + Bedrock) | COMPLETE |
 | Scoring + DynamoDB persistence | COMPLETE |
 | Alert checker + SNS | COMPLETE |
 | API Gateway (REST) | COMPLETE |
 | React dashboard (table + detail + news) | COMPLETE |
-| Company profiles (Finnhub + Polygon) | COMPLETE |
+| Company profiles (FMP + Polygon) | COMPLETE |
 | Amplify deployment (public URL) | COMPLETE |
 | Industry averages (SEC SIC static map) | COMPLETE |
 | Interest Coverage Ratio + D/E override | COMPLETE |
@@ -600,7 +563,7 @@ Architecture:
 | TTM EPS (proper 4-quarter sum) | COMPLETE |
 | Broad XBRL tags (universal coverage) | COMPLETE |
 | Industry-relative P/E (lower quartile) | COMPLETE |
-| Soft Finnhub filters | COMPLETE |
+| Soft analyst filters | COMPLETE |
 | Dynamic EDGAR dates (no hardcoded quarters) | COMPLETE |
 | Competition score (HHI + Claude hybrid) | COMPLETE |
 | EDGAR multi-tag coverage (capex, OCF, opIncome, equity, revenue) | COMPLETE |
@@ -634,12 +597,12 @@ Architecture:
 - Suite lives in `tests/` (pytest). Dev deps in `requirements-dev.txt`
   (`pytest`, `moto`, `requests-mock`) — install once with
   `.venv/bin/python3 -m pip install -r requirements-dev.txt`.
-- Run: `./scripts/run_tests.sh` (pytest, then `npx jest` for the CDK assertions, then Vitest for the frontend: `utils/history.ts` + `ScoreHistoryChart` render safety) / `-m unit|integration|regression` (pytest args only).
+- Run: `./scripts/run_tests.sh` (pytest, then `npx jest` for the CDK assertions including the Step 3 duration alarm, then Vitest for the frontend: `utils/history.ts`, `utils/signals.ts`, `utils/analyst.ts` and render safety) / `-m unit|integration|regression` (pytest args only).
 - MUST be green before every deploy. Ad-hoc `scripts/test_*.py` (live-API
   probes) are NOT the suite and are excluded from pytest collection.
 - Mocking: `moto` for DynamoDB (single-table + tracking-status-index GSI),
   `requests-mock` for Polygon/FMP, `monkeypatch` to freeze time.
-- Coverage today: enrichment trading-day (holiday regression), TRACKING field
+- Coverage today: analyst/valuation/thin-rule contracts replayed from recorded FMP responses (`test_analyst.py`, `test_valuation.py`, `test_contract_fmp.py`, fixtures in `tests/fixtures/contracts/`), Step 3 runtime with a virtual clock (`test_enrichment_runtime.py`), Step 7 recompute and score adjustments (`test_step7_valuation.py`, `test_score_adjustments.py`), analyst alerts (`test_analyst_alerts.py`), news/guidance windows and paging (`test_news_contracts.py`, `test_backfill_guidance.py`), API pass-through of the new fields (`test_api_analyst_passthrough.py`), enrichment trading-day (holiday regression), TRACKING field
   preservation across Step 7/8 (mark + first_tracked regressions), market-gate
   decisions, screening filter logic, bar finality / price canonicalisation (`test_market_time.py`, `test_bar_backfill.py`), estimate snapshots (`test_estimates.py`), the repair script, divergence/aggregation/news selection, guidance extraction + penalty + persistence + API pass-through (`test_guidance*.py`), and a Jest test asserting the Scheduler schedule. Every new change adds/extends tests for its
   blast radius; every fixed bug gets a regression test that fails on old code.
@@ -648,7 +611,7 @@ Architecture:
 - **Data-integrity audit** (`scripts/audit_data_integrity.py`): checks every
   tracked stock in the LIVE table against documented invariants (hard filters +
   overrides, sanity ranges, PEG↔forward-PE consistency, market-cap floor, data
-  recency, orphan items). Run manually (`--json` for machine output) or via the
+  recency, orphan items, `calc_version == 2`, forward P/E and target upside against `valuation_price`, target count >= 1, no value in a field listed in `estimate_thin`). Run manually (`--json` for machine output) or via the
   `audit-after-task` hook. Logic is unit-tested in `tests/test_data_integrity.py`.
   Scope limit: validates data IN DynamoDB against the rules — it cannot catch bad
   data from sources (FMP/EDGAR) or logic with no checkable DB trace.

@@ -39,7 +39,7 @@ const METRIC_DEFINITIONS: MetricDefinition[] = [
     name: 'Price-to-Earnings Ratio (P/E)',
     shortName: 'P/E',
     definition: 'How much investors pay per dollar of earnings. Measures whether a stock is overvalued or undervalued relative to its profits.',
-    formula: 'Stock Price / Earnings Per Share (trailing 12 months)',
+    formula: 'Valuation price / EDGAR trailing-12-month EPS (the same EPS basis as the industry quartile). Missing EPS → blank → fails.',
     threshold: '< industry quartile (industry-relative). Thin 4-digit SIC industries fall back to their 3-digit SIC group median; blank if still too few peers.',
     increasing: 'Stock becoming more expensive relative to earnings. Could signal overvaluation, or that investors expect accelerating future growth.',
     decreasing: 'Stock becoming cheaper relative to earnings. Could signal a buying opportunity (undervalued), or that the market expects declining earnings ahead.',
@@ -50,7 +50,7 @@ const METRIC_DEFINITIONS: MetricDefinition[] = [
     name: 'Forward Price-to-Earnings (Fwd P/E)',
     shortName: 'Fwd P/E',
     definition: 'P/E calculated using analyst-estimated next-year earnings rather than trailing. Shows what the market expects the company to earn next year. Also the numerator of the forward PEG.',
-    formula: 'Stock Price / Estimated Next-Year EPS',
+    formula: 'Valuation price / NTM EPS. NTM EPS = w × FY1 + (1 - w) × FY2 with w = days to FY1 end / 365 (0 to 1). Each year needs at least 2 analysts. If FY2 is thin, FY1 alone is used only when FY1 ends 180+ days out; otherwise blank.',
     threshold: 'Display only — not a filter (we gate valuation on industry-relative P/E and forward PEG instead).',
     increasing: 'Analysts are revising earnings estimates down, or the stock price is rising faster than expected earnings growth. Suggests overvaluation risk.',
     decreasing: 'Analysts expect stronger future earnings, or the stock price hasn\'t caught up to improving estimates. Signals potential undervaluation.',
@@ -72,7 +72,7 @@ const METRIC_DEFINITIONS: MetricDefinition[] = [
     name: 'Price-to-Free Cash Flow (P/FCF)',
     shortName: 'P/FCF',
     definition: 'How much you pay per dollar of actual cash the business generates after capital expenditures. More reliable than P/E since cash flow is harder to manipulate than earnings.',
-    formula: 'Stock Price / (Operating Cash Flow - Capital Expenditures) per Share',
+    formula: 'Valuation price / FMP free cash flow per share (TTM). Missing or <= 0 → blank → fails.',
     threshold: '< 20 (our filter)',
     increasing: 'Cash generation declining relative to price. Could mean heavy capex investment (good long-term) or deteriorating cash conversion (bad).',
     decreasing: 'Cash generation improving relative to price. The business is throwing off more cash per dollar of stock price — strong buy signal for value investors.',
@@ -83,7 +83,7 @@ const METRIC_DEFINITIONS: MetricDefinition[] = [
     name: 'Price-to-Sales (P/S)',
     shortName: 'P/S',
     definition: 'How much you pay per dollar of revenue. Revenue is harder to manipulate than earnings, so P/S is useful for valuing companies on their top line. Used to power the ▲REV flag (compared to the industry-median P/S). Note: P/S ignores debt (unlike EV/Sales); our Debt/Equity < 1 filter bounds that blind spot.',
-    formula: 'Stock Price / Revenue Per Share (TTM)',
+    formula: 'Valuation price / FMP revenue per share (TTM)',
     threshold: 'Display only — not a filter. Compared to industry-median P/S for the ▲REV flag.',
     increasing: 'Market paying more per dollar of sales. Richer valuation — the growth may already be priced in.',
     decreasing: 'Market paying less per dollar of sales. Cheaper on the top line; if revenue is accelerating this can signal mispricing (see ▲REV).',
@@ -138,7 +138,7 @@ const METRIC_DEFINITIONS: MetricDefinition[] = [
     name: 'Revenue Growth — Trailing (Rev ←)',
     shortName: 'Rev ← (trailing)',
     definition: 'How much the company\'s top-line sales grew compared to last year, from actual filings. Backward-looking. Shown for context only — it is NOT a screening filter.',
-    formula: '(Current TTM Revenue - Prior TTM Revenue) / Prior TTM Revenue',
+    formula: '(Current TTM Revenue - Prior TTM Revenue) / Prior TTM Revenue (SEC filings; the stock panel shows the basis)',
     threshold: 'Not filtered (display only)',
     increasing: 'Demand accelerating. Company is gaining market share or expanding into new markets. Combined with stable margins, this drives sustainable growth.',
     decreasing: 'Demand slowed last year. Could signal market saturation, competitive losses, or macro headwinds. We now screen on forward revenue growth instead.',
@@ -149,7 +149,7 @@ const METRIC_DEFINITIONS: MetricDefinition[] = [
     name: 'Revenue Growth — Forward (Rev →)',
     shortName: 'Rev → (forward)',
     definition: 'Analyst consensus estimate of the company\'s revenue (top-line) growth rate over the next 1-3 years. Forward-looking. This is our hard revenue filter: a company must be expected to keep growing sales.',
-    formula: 'Forward revenue CAGR from analyst estimates (nearest → furthest year)',
+    formula: 'CAGR from the latest past fiscal-year consensus row (within 400 days) to the furthest of the first 5 future rows with at least 2 revenue analysts. Years = days between the two period ends / 365.25.',
     threshold: '> 0% (hard filter — missing = FAIL)',
     increasing: 'Analysts expect sales to keep expanding. Sustainable top-line growth underpins long-term value creation.',
     decreasing: 'Analysts expect sales to shrink. A company projected to lose revenue is excluded regardless of current profitability.',
@@ -171,7 +171,7 @@ const METRIC_DEFINITIONS: MetricDefinition[] = [
     name: 'Estimated Long-Term EPS (Earnings) Growth — Forward (EPS Gr →)',
     shortName: 'EPS Gr → (forward)',
     definition: 'Analyst consensus estimate of the company\'s EARNINGS (EPS) growth rate over the next 1-3 years (CAGR to the furthest available estimate, up to 3 years). Forward-looking. Distinct from revenue growth — earnings can be temporarily negative while a company invests, even as revenue grows. Also the denominator of the forward PEG.',
-    formula: 'Analyst consensus forward EPS growth CAGR (nearest → furthest year, capped at 3)',
+    formula: 'CAGR from the latest past fiscal-year consensus EPS (within 400 days; FY1 if none) to the furthest of the first 3 future rows with at least 2 EPS analysts (FY2 or later). Years = days between period ends / 365.25. Blank when no row qualifies.',
     threshold: 'Must be > 0 for a valid forward PEG (negative/zero forward growth → PEG blank → stock fails).',
     increasing: 'Analysts becoming more optimistic about future earnings. Positive revisions often precede stock price gains.',
     decreasing: 'Analysts cutting earnings forecasts. Negative revisions signal deteriorating business outlook — but may also reflect heavy reinvestment while revenue still grows.',
@@ -182,7 +182,7 @@ const METRIC_DEFINITIONS: MetricDefinition[] = [
     name: 'Analyst Recommendation',
     shortName: 'Analyst Rec',
     definition: 'Average analyst consensus rating. Scale: 1 = Strong Buy, 2 = Buy, 3 = Hold, 4 = Sell, 5 = Strong Sell. We require Hold or better (score <= 3.0).',
-    formula: 'Weighted average of analyst ratings (Strong Buy × 1 + Buy × 2 + Hold × 3 + Sell × 4 + Strong Sell × 5) / Total Analysts',
+    formula: 'Mean of each firm\'s NEWEST grade in the last 12 months (Strong Buy / Outperform-class 1 to 1.5, Buy 2, Hold 3, Sell 4, Strong Sell 5). A firm counts once. No grade in 12 months → blank (the soft filter skips it).',
     threshold: '<= 3.0 (soft — applied if data available)',
     increasing: 'Analysts downgrading. Moving from Buy toward Hold/Sell. Suggests consensus is becoming less bullish on the stock.',
     decreasing: 'Analysts upgrading. Moving from Hold toward Buy/Strong Buy. Signals growing institutional conviction in the stock.',
@@ -350,7 +350,7 @@ export default function MetricsGuide({ stock }: Props) {
             The final ranking score that combines fundamentals, market sentiment, and competitive positioning. All components are on a 0–100 scale, so the result properly fills 0–100.
           </p>
           <div className="def-formula">
-            <span className="formula-label">Formula:</span> (0.6 × Fundamental Score) + (0.25 × Sentiment Normalized) + (0.15 × Competition Normalized) + Risk Penalties + Guidance Penalty
+            <span className="formula-label">Formula:</span> (0.6 × Fundamental Score) + (0.25 × Sentiment Normalized) + (0.15 × Competition Normalized) + Risk Penalties + Guidance Penalty + Analyst Adjustment + EPS Revision Adjustment + ▲REV bonus (+5), clamped to 0–100
           </div>
           <div className="score-breakdown-details">
             <p><strong>Sentiment Normalized (0–100):</strong> 50 + (raw_sentiment × 50 × confidence)</p>
@@ -361,6 +361,8 @@ export default function MetricsGuide({ stock }: Props) {
             <p>• Score 1 (dominant) → 100 | Score 3 (moderate) → 50 | Score 5 (fragmented) → 0</p>
             <p><strong>Risk Penalties:</strong> Fraud (-35), SEC investigation (-30), accounting irregularity (-25), revenue risk (-15), regulatory risk (-15), lawsuit/management/recall (-10)</p>
             <p><strong>Guidance Penalty (0 to -15):</strong> applied only when the earnings-guidance reading (see the Guidance card below) is negative. Points: guidance lowered vs prior +6, guidance below consensus +5, margin outlook down +4, demand outlook down +3, pull-forward or one-time items +2 (total capped at 15). Penalty = -points × confidence × decay, where decay = 1 - days since earnings / 30 (zero after 30 days). Good guidance gives no bonus.</p>
+            <p><strong>Analyst Adjustment (-8 to +3):</strong> events from the last 30 days, each scaled by decay = 1 - age / 30. Downgrade -2.0 each (downgrades total at most -6), upgrade +1.0 each (upgrades total at most +3), price-target cut of 10% or more -1.5 each (cuts total at most -3), target raise of 10% or more +0.5 each (raises total at most +1). The sum is clamped to -8…+3. Example: a downgrade 14 days old is -2 × (1 - 14/30) = -1.07.</p>
+            <p><strong>EPS Revision Adjustment (-5 to +2):</strong> uses FY1 EPS revisions from our stored daily snapshots against the snapshot dated 7 and 30 days ago (matched by fiscal period end). r = the lower of the 7-day and 30-day revision. If r is -3% or lower the adjustment is max(-5, r / 2), so -10% gives -5. Otherwise, if the 30-day revision is +5% or higher, it is min(+2, revision_30d / 5). Otherwise 0. Needs at least 2 FY1 analysts in both snapshots; without them there is no adjustment. Example: -1.96% gives 0.</p>
             <p><strong>Example:</strong> Fundamental 64, Sentiment raw -0.28 with confidence 0.55, Competition score 2 → Sentiment normalized = 42.3, Competition normalized = 75 → Investability = (0.6 × 64) + (0.25 × 42.3) + (0.15 × 75) = 38.4 + 10.6 + 11.3 = <strong>60.3</strong> before penalties.</p>
             <p><strong>Guidance example:</strong> below consensus (5) + margin down (4) + pull-forward (2) = 11 points, confidence 0.8: penalty is -8.8 on earnings day and -4.4 fifteen days later, so 60.3 becomes 51.5, then 55.9.</p>
           </div>
@@ -416,6 +418,22 @@ export default function MetricsGuide({ stock }: Props) {
           </div>
         </div>
 
+        <div className="definition-card">
+          <div className="def-header">
+            <span className="def-name">Analyst data rules</span>
+          </div>
+          <p className="def-text">
+            Grades: FMP returns each firm's full history, so we keep the newest grade per firm inside 12 months. Price targets: only notes about this company count (a note about another company filed under the ticker is dropped); we keep each firm's newest target inside 90 days and average them. The Target column shows the count, for example "$77.50 (2)". No target in 90 days leaves the target and upside blank; a year-long average is not used. Targets and estimates from a single firm or analyst are marked "thin". A thin estimate cannot satisfy a hard filter: forward P/E, EPS growth and revenue growth need at least 2 analysts, and an empty value fails the screen. The Signals column shows A▼ (downgrade in 30 days), T▼ (target cut of 10% or more in 30 days) and E▼ (FY1 EPS revised down 3% or more).
+          </p>
+        </div>
+        <div className="definition-card">
+          <div className="def-header">
+            <span className="def-name">Price basis</span>
+          </div>
+          <p className="def-text">
+            Step 3 screens on the FMP profile price (same moment as market cap), falling back to the Polygon close. Step 7 then recomputes P/E, forward P/E, PEG, P/FCF, P/S and target upside on one price, the newest final daily bar close, and re-checks the P/E, PEG and P/FCF hard filters on it. A stock that now fails moves to GRACE. The stock panel shows the valuation price and its date. Growth figures are EDGAR trailing-12-month values; FMP fiscal-year growth is used only when the filing value is missing and the fiscal year ended within 400 days, and the panel then labels it with the fiscal year end.
+          </p>
+        </div>
         <div className="definition-card">
           <div className="def-header">
             <span className="def-name">Price vs News Divergence (DIV)</span>

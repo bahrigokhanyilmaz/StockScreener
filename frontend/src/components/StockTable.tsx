@@ -3,6 +3,7 @@ import type { Stock, IndustryAverages } from '../api.ts';
 import type { TrendData } from '../utils/trends.ts';
 import { activeSignalCount } from '../utils/signals.ts';
 import SignalsCell from './SignalsCell.tsx';
+import { targetCell } from '../utils/analyst.ts';
 
 /**
  * StockTable Component
@@ -227,7 +228,7 @@ export default function StockTable({ stocks, trends, ownedSymbols, industryAvera
     { key: 'symbol', label: 'Stock', className: 'sticky-col', tooltip: 'Company ticker and name' },
     { key: 'investability_score', label: 'Score', className: 'sticky-col-2', tooltip: 'Investability Score (0-100): 60% fundamentals + 25% sentiment + 15% competition + risk and earnings-guidance penalties' },
     { key: 'risk_flags', label: 'Risk', tooltip: 'Active risk flags from news analysis (hover for details)' },
-    { key: 'signals', label: 'Signals', tooltip: 'DIV = price fell while news is positive.\nG▼ = negative earnings guidance.' },
+    { key: 'signals', label: 'Signals', tooltip: 'DIV = price fell while news is positive.\nG▼ = negative earnings guidance.\nA▼ = analyst downgrade in the last 30 days.\nT▼ = price target cut of 10% or more in the last 30 days.\nE▼ = FY1 EPS estimate revised down 3% or more.' },
     { key: 'competition_score', label: 'Comp', tooltip: 'Competition score (1=dominant, 5=fragmented). Shows HHI→Claude-adjusted. Factors in AI disruption threat (how easily offerings can be replicated by AI). Lower is better. Hover a value for reasoning.' },
     { key: 'tracking_status', label: 'Status', tooltip: 'ACTIVE = passes current filters. GRACE = previously active, monitoring for 30 days.' },
     { key: 'first_tracked', label: 'Days', tooltip: 'Days since the stock was first tracked by the pipeline' },
@@ -247,6 +248,7 @@ export default function StockTable({ stocks, trends, ownedSymbols, industryAvera
     { key: 'revenue_growth_yoy', label: 'Rev ←', tooltip: 'Revenue growth YoY (trailing, from filings). Historical — what actually happened.' },
     { key: 'est_lt_revenue_growth', label: 'Rev →', tooltip: 'Forward revenue growth CAGR from analyst estimates (1-3 years out). What analysts project.' },
     { key: 'est_lt_growth', label: 'EPS →', tooltip: 'Forward long-term EPS (earnings) growth estimate from analysts (CAGR over 1-3 years). Positive = expected earnings growth.' },
+    { key: 'analyst_target_price', label: 'Target $', tooltip: 'Analyst consensus price target and the number of firms behind it (mean of each firm\'s newest target in the last 90 days). "thin" = one firm, or estimates left empty for lack of 2 analysts.' },
     { key: 'target_price_upside', label: 'Target ↑', tooltip: 'Upside to analyst consensus price target. Green ≥20%, Yellow 0-20%, Red = above target.' },
     { key: 'analyst_count', label: 'Analysts', tooltip: 'Number of analysts covering the nearest-year EPS estimate (from FMP).' },
     { key: '_signal', label: 'Signal', tooltip: 'SELL/NEAR signal for owned stocks approaching analyst target price' },
@@ -426,6 +428,10 @@ export default function StockTable({ stocks, trends, ownedSymbols, industryAvera
                 <td style={{ color: metricColor('revenue_growth_yoy', stock.revenue_growth_yoy as number | null) }}>{formatPct(stock.revenue_growth_yoy as number | null)}</td>
                 <td style={{ color: metricColor('est_lt_growth', stock.est_lt_revenue_growth as number | null) }}>{formatPct(stock.est_lt_revenue_growth as number | null)}</td>
                 <td style={{ color: metricColor('est_lt_growth', stock.est_lt_growth as number | null) }}>{formatPct(stock.est_lt_growth as number | null)}</td>
+                <td title={targetCell(stock).tooltip}>
+                  {targetCell(stock).text}
+                  {targetCell(stock).thin && <span className="thin-badge">thin</span>}
+                </td>
                 <td style={{ color: targetUpsideColor(stock.target_price_upside) }}>{formatPct(stock.target_price_upside)}</td>
                 <td>{stock.analyst_count != null ? stock.analyst_count : '—'}</td>
                 <td>

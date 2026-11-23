@@ -5,6 +5,7 @@ import { calculateTrend } from '../utils/trends.ts';
 import type { TrendData } from '../utils/trends.ts';
 import { scoreColor } from '../utils/history.ts';
 import ScoreHistoryChart from './ScoreHistoryChart.tsx';
+import { epsRevisionLines, growthBasisLabel, noRatingNote, priceBasisLine } from '../utils/analyst.ts';
 import { daysSince, divergenceMessage, guidanceLines, isArticleScored, isNegativeGuidance } from '../utils/signals.ts';
 import MetricsGuide from './MetricsGuide.tsx';
 
@@ -176,6 +177,8 @@ export default function StockDetail({ ticker, onClose }: Props) {
             </div>
           )}
 
+          {/* Analyst, EPS revisions, price basis */}
+          <AnalystBlock stock={stock} />
           {/* Earnings Guidance */}
           {stock.guidance_signal && <GuidanceBlock signal={stock.guidance_signal} />}
 
@@ -337,6 +340,70 @@ function sentimentCaption(stock: Stock): string | undefined {
 
 const GUIDANCE_VERDICT_COLOR: Record<string, string> = { negative: '#ef4444', neutral: '#f59e0b', positive: '#22c55e' };
 
+function AnalystBlock({ stock }: { stock: Stock }) {
+  const grades = stock.analyst_grades ?? [];
+  const actions = stock.analyst_actions ?? [];
+  const changes = stock.analyst_target_changes ?? [];
+  const revisions = epsRevisionLines(stock);
+  const missingRating = noRatingNote(stock);
+  return (
+    <div className="guidance-block analyst-block">
+      <h4>Analysts</h4>
+      <div className="guidance-meta">{priceBasisLine(stock)}</div>
+      <div className="guidance-meta">
+        EPS growth basis: {growthBasisLabel(stock, 'eps')} · Revenue growth basis: {growthBasisLabel(stock, 'revenue')}
+      </div>
+      {missingRating && <div className="guidance-meta">{missingRating}</div>}
+      {stock.analyst_recommendation != null && (
+        <div className="guidance-meta">
+          Rating {stock.analyst_recommendation.toFixed(2)} (1 = Strong Buy, 5 = Strong Sell) from {stock.analyst_firm_count ?? grades.length} firms, newest grade per firm in the last 12 months
+        </div>
+      )}
+      {grades.length > 0 && (
+        <div className="guidance-lines">
+          {grades.map(g => (
+            <div key={g.firm} className="guidance-line">
+              <span className="guidance-label">{g.firm}</span>
+              <span className="guidance-value">{g.grade} · {g.date}</span>
+            </div>
+          ))}
+        </div>
+      )}
+      {actions.length > 0 && (
+        <div className="guidance-actions">
+          {actions.map((a, i) => (
+            <span key={i} className="guidance-action">{a.date} {a.firm}: {a.action} {a.from ?? '?'} → {a.to ?? '?'}</span>
+          ))}
+        </div>
+      )}
+      <div className="guidance-meta">
+        {stock.analyst_target_price != null
+          ? `Target $${stock.analyst_target_price.toFixed(2)} from ${stock.analyst_target_count ?? '?'} firm(s), newest per firm in the last 90 days`
+          : 'No price target in the last 90 days'}
+      </div>
+      {changes.length > 0 && (
+        <div className="guidance-actions">
+          {changes.map((c, i) => (
+            <span key={i} className="guidance-action">{c.date} {c.firm}: ${c.from_target} → ${c.to_target} ({c.pct.toFixed(1)}%)</span>
+          ))}
+        </div>
+      )}
+      {stock.estimate_thin && stock.estimate_thin.length > 0 && (
+        <div className="guidance-meta">Left empty for thin coverage (under 2 analysts): {stock.estimate_thin.join(', ')}</div>
+      )}
+      {revisions.length > 0 && (
+        <div className="guidance-lines">
+          {revisions.map(r => (
+            <div key={r.label} className="guidance-line">
+              <span className="guidance-label">{r.label}</span>
+              <span className="guidance-value">{r.value}{r.base ? ` vs ${r.base}` : ''}</span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
 function GuidanceBlock({ signal }: { signal: GuidanceSignal }) {
   const stated = signal.evidence_fields_present?.length ?? 0;
   return (

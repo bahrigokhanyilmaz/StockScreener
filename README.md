@@ -5,13 +5,14 @@ A value stock screening application that combines fundamental financial analysis
 ## What It Does
 
 1. **Scans the entire US stock market** — SEC EDGAR provides financials for ~5,097 companies in ~10 API calls
-2. **Two-pass filtering** — Pre-screen (EDGAR metrics) narrows to ~69, then full screen (with Finnhub enrichment) to ~6 final picks
+2. **Two-pass filtering** — Pre-screen (EDGAR metrics) narrows to a few hundred, price-dependent checks leave ~30, then FMP enrichment and the full screen (missing data = fail) leave the final picks
 3. **Fetches news** — Recent articles from ~10,000 sources per passing stock (TickerTick)
 4. **Analyzes sentiment** — Claude AI (Bedrock Haiku 4.5) scores each article and detects risk flags. Recent articles weigh more (4-day half-life), repeated coverage of one event counts once, and company press releases weigh half
    A price-vs-news flag warns when positive sentiment meets a sharp 3-day drop (advisory only)
    After earnings, one Claude call reads the transcript or release and extracts the guidance (vs prior, vs consensus, margin, demand, pull-forward); a negative reading lowers the score by up to 15 points, fading over 30 days
-5. **Calculates investability** — Combines fundamental quality (60%), sentiment (25%) and competition (15%) into a 0-100 score, less risk-flag and earnings-guidance penalties
-6. **Shows company profiles** — Business descriptions from Polygon, logos/industry from Finnhub
+   Analyst downgrades, price-target cuts and falling EPS estimates in the last 30 days also adjust the score (see below)
+5. **Calculates investability** — Combines fundamental quality (60%), sentiment (25%) and competition (15%) into a 0-100 score, less risk-flag, earnings-guidance, analyst-action and EPS-revision adjustments
+6. **Shows company profiles** — Business descriptions, logos and industry from FMP; the panel shows the valuation price and its date, the newest grade per firm, price targets and EPS revisions
 7. **Alerts you** — Email notification when stocks breach thresholds or new value picks appear
 
 ## Architecture
@@ -21,12 +22,12 @@ AWS serverless — runs daily Mon-Fri at 5 PM ET (DST-aware, after the 4 PM clos
 ```
 EventBridge Scheduler (Mon-Fri 5PM America/New_York) → Step Functions (8-step pipeline)
   Step 1: EDGAR Bulk Fundamentals (~10 API calls → 5,097 companies)
-  Step 2: Pre-Screen (D/E, QR, OpMargin, EPS Growth, Rev Growth → ~69 pass)
-  Step 3: Polygon Bulk Prices (1 call) + Finnhub Metrics (3 calls/stock for ~69 candidates)
-  Step 4: Full Screen (all 12 filters, missing data = FAIL → ~6 pass)
+  Step 2: Pre-Screen (D/E, QR, OpMargin, EPS Growth → a few hundred pass)
+  Step 3: Polygon Bulk Prices (1 call) + price-dependent filter + FMP enrichment (6 calls/survivor, plus tracked stocks; 6 workers, 4 req/s, duration alarm at 800 s)
+  Step 4: Full Screen (all hard filters, missing data = FAIL)
   Step 5: News Fetch (FMP + TickerTick after earnings/divergence/thin coverage, company-filtered, max 12 articles/stock)
   Step 6: Sentiment Analysis + earnings guidance extraction (Bedrock Claude Haiku 4.5)
-  Step 7: Score Calculator (investability score + Polygon company descriptions + DynamoDB)
+  Step 7: Score Calculator (one canonical price, valuation recompute + hard-filter re-check, investability score, DynamoDB; `calc_version` 2)
   Step 8: Alert Checker (threshold monitoring + tracking lifecycle + SNS)
 
 API Gateway (REST) → Lambda → DynamoDB → React Dashboard
@@ -86,28 +87,30 @@ Based on value investing principles. All configurable via `shared/config/screene
 
 | Filter | Type | Threshold | Source |
 |--------|------|-----------|--------|
-| P/E Ratio | max | 50 | Polygon Price ÷ EDGAR EPS |
-| Forward P/E | max | 20 | Finnhub |
-| PEG Ratio | max | 1.0 | P/E ÷ EDGAR EPS Growth |
-| Price/FCF | max | 20 | Polygon Price ÷ EDGAR FCF |
+| P/E Ratio | max | industry-relative threshold | Price ÷ EDGAR TTM EPS |
+| PEG Ratio | max | 1.0 | Forward P/E ÷ (forward EPS growth × 100); forward estimates need 2+ analysts |
+| Price/FCF | max | 20 | Price ÷ FMP free cash flow per share |
 | Debt/Equity | max | 1.0 | EDGAR |
 | Quick Ratio | min | 1.0 | EDGAR |
 | Operating Margin | min | 0% | EDGAR |
 | EPS Growth YoY | min | 0% | EDGAR |
-| Revenue Growth YoY | min | 0% | EDGAR |
-| Est. LT Growth | min | 0% | Finnhub |
-| Analyst Recommendation | max | 3.0 | Finnhub (1=Strong Buy, 5=Strong Sell) |
-| Sentiment Score | min | -0.3 | Bedrock Claude |
+| Forward Revenue Growth | min | 0% | FMP analyst estimates (2+ analysts) |
+| Est. LT Growth (soft) | min | 0% | FMP analyst estimates (2+ analysts) |
+| Analyst Recommendation (soft) | max | 3.0 | FMP grades: newest grade per firm in 12 months (1=Strong Buy, 5=Strong Sell) |
 
-**Deferred** (no reliable free source): `target_price_upside`, `institutional_transactions`
+**Deferred** (no reliable free source): `institutional_transactions`. `target_price_upside` is computed and displayed; its threshold filter is deferred.
+
+**Score adjustments** (Investability stays clamped to 0-100): analyst adjustment -8 to +3 from the last 30 days (downgrade -2, upgrade +1, target cut of 10%+ -1.5, raise of 10%+ +0.5, each fading linearly to 0 over 30 days, with caps) and EPS revision adjustment -5 to +2 from FY1 estimate revisions over 7 and 30 days. Exact formulas: the Metrics Guide tab and `.kiro/steering/architecture.md`.
+
+**Data rules**: an estimate from fewer than 2 analysts is left empty (so the stock fails the hard filter), the price target is the mean of each firm's newest target in 90 days, and Step 7 recomputes every price-dependent metric on the newest final close before re-checking the P/E, PEG and P/FCF filters.
 
 ## Data Sources
 
 | Source | What | Cost | Rate Limit |
 |--------|------|------|------------|
 | SEC EDGAR | Financial statements (~5,097 companies) | Free | Unlimited |
-| Polygon.io | Stock prices (grouped daily) + company descriptions | Free | 5 req/min |
-| Finnhub | Forward P/E, LT Growth, Analyst Recs, Logo, Industry | Free | 60 req/min |
+| Polygon.io | Stock prices (grouped daily), market-holiday calendar | Free | 5 req/min |
+| FMP | Profile, ratios, estimates, grades, price targets, price bars, news | Plan NOT CHECKED | Step 3 limiter 4 req/s (plan limit NOT CHECKED) |
 | TickerTick | News articles per ticker | Free | 10 req/min |
 | Bedrock Claude Haiku 4.5 | Sentiment analysis | ~$3.60/month | Pay per token |
 
@@ -123,16 +126,16 @@ stock-screener/
 │   │       ├── edgar_provider.py      ACTIVE: EDGAR Frames API
 │   │       └── fmp_provider.py        INACTIVE: retained for paid upgrade
 │   ├── stock-screener/                Steps 2 & 4: Value filter (pre-screen + full screen)
-│   ├── enrichment/                    Step 3: Polygon prices + Finnhub metrics + profiles
+│   ├── enrichment/                    Step 3: Polygon prices + FMP enrichment (parallel, rate-limited)
 │   ├── news-fetcher/                  Step 5: FMP + TickerTick news (company filter, call budget)
 │   ├── sentiment-analyzer/            Step 6: Bedrock/Claude sentiment
-│   ├── score-calculator/              Step 7: Investability score + Polygon descriptions + DynamoDB
+│   ├── score-calculator/              Step 7: Valuation recompute + investability score + DynamoDB
 │   ├── alert-checker/                 Step 8: Threshold monitoring + SNS alerts
 │   └── api/                           REST API for dashboard
 ├── frontend/                          React + TypeScript dashboard (Vite 8)
 │   └── src/components/
 │       ├── StockTable.tsx             Metrics table with color-coded pass/fail
-│       ├── StockDetail.tsx            Company profile + scores + news
+│       ├── StockDetail.tsx            Company profile + scores + analysts + news
 │       └── ScoreHistoryChart.tsx      Responsive SVG score history (30D/90D/1Y/All)
 ├── shared/config/
 │   └── screener-filters.json          Filter thresholds (source of truth)

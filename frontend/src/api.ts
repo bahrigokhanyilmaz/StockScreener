@@ -43,6 +43,22 @@ export interface GuidanceSignal {
   extracted_on: string;
 }
 
+export interface AnalystGrade { firm: string; grade: string; score: number; date: string }
+/** Grade change inside the last 90 days (Step 3). */
+export interface AnalystAction { firm: string; from: string | null; to: string | null; action: string; date: string }
+export interface AnalystTarget { firm: string; target: number; date: string }
+/** Per-firm target change; pct is in percent (-23.53 = -23.53%). */
+export interface AnalystTargetChange { firm: string; from_target: number; to_target: number; pct: number; date: string }
+/** EPS revisions in percent versus the stored snapshot dated on/before today-7 and today-30. */
+export interface EpsRevision {
+  fy1_7d: number | null;
+  fy2_7d: number | null;
+  fy1_30d: number | null;
+  fy2_30d: number | null;
+  base_7d_date: string | null;
+  base_30d_date: string | null;
+  new_cut: boolean;
+}
 export interface Stock {
   symbol: string;
   company_name: string;
@@ -81,6 +97,29 @@ export interface Stock {
   target_price_upside: number | null;
   analyst_target_price: number | null;
   analyst_count: number | null;
+  analyst_recommendation?: number | null;
+  analyst_firm_count?: number | null;
+  analyst_grades?: AnalystGrade[] | null;
+  analyst_actions?: AnalystAction[] | null;
+  analyst_target_count?: number | null;
+  analyst_targets?: AnalystTarget[] | null;
+  analyst_target_changes?: AnalystTargetChange[] | null;
+  grades_unmapped?: string[] | null;
+  estimate_thin?: string[] | null;
+  eps_revision?: EpsRevision | null;
+  eps_ttm?: number | null;
+  eps_ntm?: number | null;
+  eps_ntm_basis?: string | null;
+  pe_ratio_fmp?: number | null;
+  valuation_price?: number | null;
+  valuation_as_of?: string | null;
+  valuation_failed?: string[] | null;
+  eps_growth_fy?: number | null;
+  revenue_growth_fy?: number | null;
+  growth_fy_period?: string | null;
+  eps_growth_basis?: string | null;
+  revenue_growth_basis?: string | null;
+  calc_version?: number | null;
   interest_coverage_ratio: number | null;
   hhi_score: number | null;
   competition_score: number | null;

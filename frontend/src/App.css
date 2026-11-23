@@ -1773,3 +1773,14 @@ th.sticky-col-2 {
 }
 .article-sentiment.zero { color: #94a3b8; }
 .article-confidence { margin-left: 0.4rem; font-size: 0.6rem; color: #64748b; }
+
+.analyst-marker { background: #422006; color: #fcd34d; margin-left: 0.2rem; }
+.thin-badge {
+  margin-left: 0.3rem;
+  padding: 0.05rem 0.25rem;
+  border-radius: 3px;
+  background: #422006;
+  color: #fcd34d;
+  font-size: 0.6rem;
+  font-weight: 700;
+}
