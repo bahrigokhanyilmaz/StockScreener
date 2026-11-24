@@ -224,3 +224,33 @@ def test_failed_calls_do_not_erase_stored_enrichment_fields(table, sim, monkeypa
     item = table.get_item(Key={"PK": "STOCK#AAA", "SK": "LATEST"})["Item"]
     assert item["fcf_per_share_fmp"] == 7     # ratios call failed: stored value kept
     assert item["screen_price"] == 50          # other fields still refreshed
+# --- review finding 4: the budget is anchored to handler start / Lambda remaining time ---
+def test_budget_counts_time_spent_before_the_fmp_phase(sim, monkeypatch):
+    """Stages A-C took 790 s before the FMP phase: only 10 s of the 800 s candidate budget remain."""
+    monkeypatch.setattr(enrichment, "CANDIDATE_BUDGET_S", 800)
+    cands = [_stock(f"C{i}") for i in range(40)]
+    res = _run(cands, [], start=sim.now() - 790)
+    assert res["deferred"], "pre-FMP time must count against the budget"
+    assert res["enriched"] + len(res["deferred"]) == 40
+    assert res["enriched"] < 40
+
+
+def test_budget_without_start_anchor_keeps_the_fmp_phase_clock(sim):
+    res = _run([_stock(f"C{i}") for i in range(10)], [])
+    assert res["deferred"] == [] and res["enriched"] == 10
+
+
+def test_lambda_deadline_stops_new_stocks_even_when_the_budget_is_not_reached(sim):
+    cands = [_stock(f"C{i}") for i in range(40)]
+    res = _run(cands, [], deadline=sim.now() + 15)
+    assert res["deferred"], "the Lambda deadline must defer stocks"
+    assert res["enriched"] + len(res["deferred"]) == 40
+
+
+def test_lambda_deadline_helper_reserves_time_for_persisting():
+    class Ctx:
+        def get_remaining_time_in_millis(self):
+            return 600_000
+    assert enrichment._lambda_deadline(Ctx(), now=1000.0) == 1000.0 + 600 - enrichment.POST_FMP_RESERVE_S
+    assert enrichment._lambda_deadline(None, now=1000.0) is None
+    assert enrichment._lambda_deadline(object(), now=1000.0) is None

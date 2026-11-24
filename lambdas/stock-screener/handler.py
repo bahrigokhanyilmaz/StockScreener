@@ -211,7 +211,7 @@ def screen_stock(stock: dict, filters: dict, thresholds: Optional[dict] = None, 
                                             "institutional_transactions", "analyst_recommendation"}
 
             # Soft filters: skip without penalty if data is unavailable.
-            # These depend on analyst coverage (Finnhub) which varies by stock.
+            # These depend on analyst coverage (FMP) which varies by stock.
             # When present, they must pass. When absent, they don't block.
             soft_filters = {"est_lt_growth", "analyst_recommendation"}
 

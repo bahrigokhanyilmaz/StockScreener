@@ -12,7 +12,7 @@ Stage 1 — Bulk data (0 per-symbol calls):
 Stage 2 — Local compute & pre-filter (in-memory, milliseconds):
   - Calculate P/E locally: Price ÷ EPS (no API needed)
   - Apply hard filters: P/E < industry median, D/E < 1 (or ICR>3), QR > 1, OpMargin > 0
-  - ~69 → ~30-50 survivors
+  - Measured 2026-11-20: 411 candidates reach Stage 3, 347 are enriched (not ~30-50)
 
 Stage 3 — FMP enrichment (only for survivors):
   - /stable/ratios-ttm → per-share FCF and revenue, D/E, ICR, QR, margin (its P/E kept as pe_ratio_fmp only)
@@ -21,12 +21,15 @@ Stage 3 — FMP enrichment (only for survivors):
   - /stable/price-target-news → newest target per firm in 90 days (own-company rows only)
   - /stable/grades → newest grade per firm in 365 days → recommendation (1-5)
   - /stable/profile → Description, logo, website, sector, industry
-  - 6 calls per survivor × ~30-50 stocks = ~180-300 FMP calls
-  - At 300 req/min = ~1-2 minutes
+  - 6 calls per survivor (profile first; a stock excluded by the profile costs 1 call)
+    × 347 enriched + tracked refresh: 2,082 calls measured on 2026-11-20, 2,722 planned bound
+  - 6 workers behind a 4 req/s limiter = ~680 s bound (old sequential run: 725-871 s)
+  - Budgets (800 s candidates / 700 s tracked) count from handler start; no new stock starts
+    inside the last 120 s of the Lambda timeout; skipped stocks are deferred, not dropped
 
 Total API calls per run:
   - Polygon: 1 (grouped daily prices)
-  - FMP: ~180-300 (only for pre-filtered candidates)
+  - FMP: 2,082 measured on 2026-11-20 (2,722 planned bound incl. tracked refresh)
 
 Environment Variables:
     POLYGON_API_KEY_PARAM  - SSM path for Polygon.io key
@@ -494,6 +497,7 @@ FMP_RATE_PER_SECOND = 4          # 240/min, below the 300/min this code was writ
 FMP_WORKERS = 6
 CANDIDATE_BUDGET_S = 800         # no new candidate stock is started after this many seconds
 TRACKED_BUDGET_S = 700           # no new tracked-refresh stock is started after this many seconds
+POST_FMP_RESERVE_S = 120         # kept free of the Lambda timeout for the persist + S3 output after FMP
 MARKET_CAP_FLOOR = 150_000_000
 
 
@@ -680,11 +684,20 @@ def fetch_fmp_grades(symbol: str, api_key: str, today: str) -> dict:
     return result
 
 
+def _lambda_deadline(context, now=None):
+    """Monotonic time after which no new FMP stock may start: the Lambda's remaining time
+    minus POST_FMP_RESERVE_S. None when there is no Lambda context (local runs)."""
+    getter = getattr(context, "get_remaining_time_in_millis", None)
+    if getter is None:
+        return None
+    return (now if now is not None else _now()) + getter() / 1000.0 - POST_FMP_RESERVE_S
+
+
 def _fetch_fmp_bundle(stock: dict, api_key: str, business_date: str, tracked: bool,
-                      start: float, budget: float) -> dict:
+                      start: float, budget: float, deadline: float = None) -> dict:
     """Worker: all FMP calls for one stock, profile first. No shared state is written
     here; the main thread applies the result in input order."""
-    if _now() - start >= budget:
+    if _now() - start >= budget or (deadline is not None and _now() >= deadline):
         return {"status": "deferred"}
     _TL.failed = 0
     symbol = stock.get("symbol", "")
@@ -708,25 +721,30 @@ def _fetch_fmp_bundle(stock: dict, api_key: str, business_date: str, tracked: bo
             "profile_fetched": profile_ok, "complete": _TL.failed == 0}
 
 
-def run_fmp_enrichment(candidates: list, tracked: list, api_key: str, business_date: str) -> dict:
+def run_fmp_enrichment(candidates: list, tracked: list, api_key: str, business_date: str,
+                       start: float = None, deadline: float = None) -> dict:
     """
     Stage 3: FMP enrichment of the pre-filter candidates, then the N1 refresh of tracked
     stocks that are not candidates. FMP_WORKERS threads share one rate limiter. Tasks are
     queued candidates first, so the tracked refresh only uses the time candidates leave.
     Returns {"enriched", "tracked_refreshed", "deferred", "fmp_calls"}; deferred stocks
     were not started because their budget ran out (they are marked `_fmp_deferred`).
+    `start` is the handler's start on the `_now()` clock, so Stages A-C count against the
+    budgets (default: the start of this phase). `deadline` is the Lambda-remaining-time
+    cutoff from `_lambda_deadline`; no new stock starts after it.
     """
     global _FMP_CALLS
     with _CALL_LOCK:
         calls_before = _FMP_CALLS
-    start = _now()
+    if start is None:
+        start = _now()
     jobs = [(s, False, CANDIDATE_BUDGET_S) for s in candidates] + \
            [(s, True, TRACKED_BUDGET_S) for s in tracked]
     enriched = tracked_refreshed = 0
     deferred = []
     with ThreadPoolExecutor(max_workers=FMP_WORKERS) as pool:
         futures = [(stock, is_tracked, pool.submit(_fetch_fmp_bundle, stock, api_key, business_date,
-                                                   is_tracked, start, budget))
+                                                   is_tracked, start, budget, deadline))
                    for stock, is_tracked, budget in jobs]
         for i, (stock, is_tracked, fut) in enumerate(futures):
             symbol = stock.get("symbol", "")
@@ -1038,6 +1056,7 @@ def handler(event, context):
     from pipeline_io import read_pipeline_input, write_pipeline_output
 
     start_time = datetime.now(timezone.utc)
+    handler_start = _now()
     print(f"Starting enrichment at {start_time.isoformat()}")
 
     # Read pre-screened stocks from S3
@@ -1107,7 +1126,8 @@ def handler(event, context):
         except Exception as e:
             print(f"  WARN could not load tracked stocks for the FMP refresh: {e}")
     print(f"  Stage 3: FMP enrichment for {len(candidates)} candidates + {len(tracked)} tracked stocks...")
-    fmp = run_fmp_enrichment(candidates, tracked, fmp_key, business_date)
+    fmp = run_fmp_enrichment(candidates, tracked, fmp_key, business_date,
+                             start=handler_start, deadline=_lambda_deadline(context))
     fmp_enriched = fmp["enriched"]
     # Output: ALL candidates except those excluded by FMP (not found / below the market cap
     # floor) or deferred by the time budget (un-enriched stocks would fail Step 4 as Missing Data)
