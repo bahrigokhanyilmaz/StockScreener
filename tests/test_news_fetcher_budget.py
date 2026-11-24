@@ -12,12 +12,14 @@ import os
 import sys
 import time as real_time
 import types
+from datetime import datetime, timedelta, timezone
 import pytest
 from conftest import load_handler
 
 fh = load_handler("news-fetcher")
 FIXTURES = os.path.join(os.path.dirname(__file__), "fixtures", "hlio")
 HLIO_NAME = "Helios Technologies, Inc."
+FROZEN_NOW = datetime(2026, 11, 9, 22, 0, tzinfo=timezone.utc)
 
 
 def _fixture(name):
@@ -63,6 +65,7 @@ def env(dynamodb_table, monkeypatch):
         read_pipeline_input=lambda e: e, write_pipeline_output=lambda r, step_name: r))
     monkeypatch.setattr(fh, "get_fmp_key", lambda: "k")
     monkeypatch.setattr(fh, "new_york_date", lambda now=None: "2026-11-09")
+    monkeypatch.setattr(fh, "_now_utc", lambda: FROZEN_NOW)
     monkeypatch.delenv("RAW_DATA_BUCKET", raising=False)
     return types.SimpleNamespace(clock=clock, table=dynamodb_table, monkeypatch=monkeypatch)
 
@@ -140,7 +143,7 @@ def test_transcript_triplicate_keeps_the_9999_char_copy(env):
 
 @pytest.mark.unit
 def test_fmp_only_duplicate_titles_are_removed(env):
-    dup = {"title": "Acme Corp Q3 call", "description": "short", "published_at": "2026-10-01 10:00:00",
+    dup = {"title": "Acme Corp Q3 call", "description": "short", "published_at": "2026-11-05 10:00:00",
            "source": "a", "url": "", "ticker": ""}
     dup2 = {**dup, "description": "a much longer description of the same piece", "source": "b"}
     _fmp(env, {"ACME": [dup, dup2] + _fmp_filler(4)})
@@ -294,3 +297,77 @@ def test_prior_guidance_identity_is_read_and_passed_to_step_6(env):
     assert prior == {"event_key": "ACME:2026-11-05", "event_date": "2026-11-05",
                      "input_chars": 4321, "extraction_count": 1}      # identity only, ints stay ints
     json.dumps(out)
+
+
+# ---------- freshness (round 3 C): a real published_at filter before sentiment ----------
+
+def _aged(title, days, desc="d" * 100, published=None):
+    when = (FROZEN_NOW - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+    return {"title": title, "description": desc, "published_at": when if published is None else published,
+            "source": "s", "url": "", "ticker": ""}
+
+
+def _tt_story(title, days, desc="Acme Corp stock news " + "d" * 80):
+    ts = int((FROZEN_NOW - timedelta(days=days)).timestamp() * 1000)
+    return {"title": title, "description": desc, "url": "u", "site": "s", "time": ts}
+
+
+@pytest.mark.regression
+def test_fmp_and_tickertick_stale_and_undated_articles_never_reach_sentiment(env):
+    """lookback_hours: 168 was only a label: a 92-day-old FMP story and a 20-day-old TickerTick story passed."""
+    _fmp(env, {"ACME": [_aged("Acme fresh fmp", 2), _aged("Acme old fmp 92d", 92),
+                        _aged("Acme undated fmp", 0, published="")]})
+    _install_http(env, [_tt_story("Acme Corp fresh tt", 3), _tt_story("Acme Corp stale tt", 20),
+                        _tt_story("Acme Corp edge tt", 14)])
+    out = _run(env, [_stock("ACME")])
+    stock = out["stocks_with_news"][0]
+    assert {a["title"] for a in stock["articles"]} == {"Acme fresh fmp", "Acme Corp fresh tt", "Acme Corp edge tt"}
+    assert stock["article_count"] == 3
+    assert stock["articles_dropped_stale"] == 2 and stock["articles_dropped_undated"] == 1
+    assert stock["news_as_of"] == FROZEN_NOW.isoformat()
+    assert stock["newest_article_at"] == (FROZEN_NOW - timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+@pytest.mark.unit
+def test_metadata_states_real_window_instead_of_lookback_label(env):
+    _fmp(env, {"ACME": [_aged("Acme fresh", 1), _aged("Acme old", 50)]})
+    _install_http(env)
+    meta = _run(env, [_stock("ACME")])["metadata"]
+    assert "lookback_hours" not in meta
+    assert meta["max_age_days"] == 14 and meta["evidence_max_age_days"] == 30
+    assert meta["news_as_of"] == FROZEN_NOW.isoformat() and meta["articles_dropped_stale"] == 1
+
+
+@pytest.mark.regression
+def test_old_earnings_text_stays_for_guidance_only_when_it_is_event_evidence(env):
+    """An event 20 days ago is still inside the 30-day guidance window: its transcript is kept
+    for the extraction but flagged evidence_only so it is neither scored nor stored."""
+    _fmp(env, {"ACME": [_aged("Acme Q3 2026 Earnings Call Transcript", 20, desc="t" * 3000),
+                        _aged("Acme opens new plant", 20), _aged("Acme fresh note", 1)]})
+    _install_http(env)
+    stock = _run(env, [_stock("ACME")])["stocks_with_news"][0]
+    by_title = {a["title"]: a for a in stock["articles"]}
+    assert by_title["Acme Q3 2026 Earnings Call Transcript"]["evidence_only"] is True
+    assert "Acme opens new plant" not in by_title
+    assert "evidence_only" not in by_title["Acme fresh note"]
+    assert stock["earnings_event"]["event_date"] == "2026-10-20"
+
+
+@pytest.mark.unit
+def test_stock_with_no_fresh_article_is_still_emitted_with_empty_articles(env):
+    _fmp(env, {"ACME": [_aged("Acme old", 60)]})
+    _install_http(env)
+    stock = _run(env, [_stock("ACME")])["stocks_with_news"][0]
+    assert stock["articles"] == [] and stock["article_count"] == 0
+    assert stock["newest_article_at"] is None
+
+
+@pytest.mark.regression
+def test_stale_fmp_articles_do_not_count_as_coverage_for_the_tickertick_call(env):
+    """Six FMP articles that are all 30+ days old used to make the stock look well covered (>= 4), so
+    TickerTick was never asked and the stock ended with no fresh news at all."""
+    _fmp(env, {"ACME": [_aged(f"Acme stale {i}", 30 + i) for i in range(6)]})
+    urls = _install_http(env, [_tt_story("Acme Corp fresh tt", 1)])
+    stock = _run(env, [_stock("ACME")])["stocks_with_news"][0]
+    assert len(urls) == 1
+    assert [a["title"] for a in stock["articles"]] == ["Acme Corp fresh tt"]

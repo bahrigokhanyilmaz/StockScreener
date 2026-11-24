@@ -7,6 +7,7 @@ import { scoreColor } from '../utils/history.ts';
 import ScoreHistoryChart from './ScoreHistoryChart.tsx';
 import { epsRevisionLines, growthBasisLabel, noRatingNote, priceBasisLine } from '../utils/analyst.ts';
 import { daysSince, divergenceMessage, guidanceLines, isArticleScored, isNegativeGuidance } from '../utils/signals.ts';
+import { NO_FRESH_NEWS_TEXT, articleAgeLabel, newsAsOfLabel, parseArticleTime } from '../utils/news.ts';
 import MetricsGuide from './MetricsGuide.tsx';
 
 /**
@@ -39,6 +40,7 @@ export default function StockDetail({ ticker, onClose }: Props) {
   const [trend, setTrend] = useState<TrendData | null>(null);
   const [loading, setLoading] = useState(true);
   const [newsExpanded, setNewsExpanded] = useState(true);
+  const nowMs = Date.now();
   const [activeTab, setActiveTab] = useState<'overview' | 'metrics'>('overview');
 
   useEffect(() => {
@@ -58,8 +60,8 @@ export default function StockDetail({ ticker, onClose }: Props) {
         // Order news newest-first by publication date. Articles without a
         // published_at fall to the bottom.
         const sortedNews = [...(newsData.articles || [])].sort((a, b) => {
-          const ta = a.published_at ? new Date(a.published_at).getTime() : 0;
-          const tb = b.published_at ? new Date(b.published_at).getTime() : 0;
+          const ta = parseArticleTime(a.published_at) ?? 0;
+          const tb = parseArticleTime(b.published_at) ?? 0;
           return tb - ta;
         });
         setNews(sortedNews);
@@ -225,7 +227,7 @@ export default function StockDetail({ ticker, onClose }: Props) {
             {newsExpanded && (
               <div className="news-list">
                 {news.length === 0 ? (
-                  <p className="news-empty">Loading news...</p>
+                  <p className="news-empty">{NO_FRESH_NEWS_TEXT}</p>
                 ) : (
                   news.map((article, i) => {
                     const scored = isArticleScored(article);
@@ -246,7 +248,7 @@ export default function StockDetail({ ticker, onClose }: Props) {
                         </span>
                         <span className="news-meta">
                           {article.source}
-                          {article.published_at ? ` · ${formatTimeAgo(article.published_at)}` : ''}
+                          {` · ${articleAgeLabel(article.published_at, nowMs)}`}
                           {hasScore && (
                             <span className={`article-sentiment ${article.sentiment! > 0 ? 'positive' : article.sentiment! < 0 ? 'negative' : 'zero'}`}>
                               {article.sentiment! > 0 ? '+' : ''}{(article.sentiment! * 100).toFixed(0)}
@@ -335,6 +337,8 @@ function sentimentCaption(stock: Stock): string | undefined {
   const total = stock.sentiment_article_count;
   if (scored != null && total != null) parts.push(`scored ${scored} of ${total} articles`);
   if (stock.sentiment_confidence != null) parts.push(`confidence ${(stock.sentiment_confidence * 100).toFixed(0)}%`);
+  const asOf = newsAsOfLabel(stock, Date.now());
+  if (asOf) parts.push(asOf);
   return parts.length ? parts.join(' · ') : undefined;
 }
 
@@ -465,24 +469,6 @@ function sentimentColor(score: number | null): string {
   if (score > 0.1) return '#22c55e';
   if (score < -0.1) return '#ef4444';
   return '#f59e0b';
-}
-
-function formatTimeAgo(timestamp: number | string): string {
-  const now = Date.now();
-  let ms: number;
-  if (typeof timestamp === 'string') {
-    // FMP format: "2026-08-02 08:53:01"
-    ms = new Date(timestamp.replace(' ', 'T') + 'Z').getTime();
-  } else {
-    ms = timestamp > 1e12 ? timestamp : timestamp * 1000;
-  }
-  const diff = now - ms;
-  if (diff < 0) return 'just now';
-  const hours = Math.floor(diff / 3600000);
-  if (hours < 1) return 'just now';
-  if (hours < 24) return `${hours}h ago`;
-  const days = Math.floor(hours / 24);
-  return `${days}d ago`;
 }
 
 function formatArticleFlag(flag: string): string {

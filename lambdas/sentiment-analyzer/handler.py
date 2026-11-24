@@ -34,7 +34,8 @@ from datetime import datetime, timezone
 import boto3
 
 from guidance import GUIDANCE_MAX_CALLS, extract_guidance, select_guidance_targets
-from news_text import dedupe_articles, published_utc
+from market_time import new_york_date, parse_utc_iso
+from news_text import NEWS_MAX_AGE_DAYS, article_age_days, dedupe_articles, is_fresh, published_utc
 
 # AWS clients
 s3_client = boto3.client("s3")
@@ -170,7 +171,7 @@ COMPETITION_PROMPT = """You are a financial analyst assessing the competitive la
 
 CONTEXT:
 - SEC SIC Industry: {sic_industry}
-- HHI-based competition score: {hhi_score}/5 (1=concentrated/low competition, 5=fragmented/high competition)
+- HHI-based competition score: {hhi_text} (1=concentrated/low competition, 5=fragmented/high competition)
 - NOTE: The HHI score is computed from SEC SIC industry classifications which are BROAD. A company may dominate a specific niche within a broadly classified industry. Adjust accordingly.
 - NOTE: Your training data may not reflect very recent market entries, exits, mergers, or competitive shifts. If the article summaries below mention new competitors, market share changes, or industry consolidation, factor that into your adjustment.
 
@@ -215,7 +216,7 @@ def assess_competition(stock: dict, analyzed_articles: list, model_id: str) -> d
     ticker = stock.get("symbol", "?")
     company_name = stock.get("company_name", ticker)
     sic_industry = stock.get("sic_industry", stock.get("_sic_industry", "Unknown"))
-    hhi_score = stock.get("hhi_score", 3)  # Default to middle if not available
+    hhi_score = stock.get("hhi_score")  # None when the industry HHI is missing or older than HHI_MAX_AGE_DAYS
 
     # Build article summaries for context
     summaries = []
@@ -229,7 +230,8 @@ def assess_competition(stock: dict, analyzed_articles: list, model_id: str) -> d
         ticker=ticker,
         company_name=company_name,
         sic_industry=sic_industry,
-        hhi_score=hhi_score,
+        hhi_text=f"{hhi_score}/5" if hhi_score is not None
+        else "not available (no industry HHI newer than 7 days): judge from the company and the articles alone",
         article_summaries=article_summaries,
     )
 
@@ -255,6 +257,7 @@ def assess_competition(stock: dict, analyzed_articles: list, model_id: str) -> d
         return {
             "hhi_score": hhi_score,
             "competition_score": _clamp_competition_score(analysis.get("competition_score"), hhi_score),
+            "competition_source": "claude",
             "ai_threat": analysis.get("ai_threat", ""),
             "competition_reasoning": analysis.get("reasoning", ""),
         }
@@ -262,21 +265,42 @@ def assess_competition(stock: dict, analyzed_articles: list, model_id: str) -> d
         print(f"    Warning: Competition assessment failed for {ticker}: {e}")
         return {
             "hhi_score": hhi_score,
-            "competition_score": hhi_score,  # Fall back to HHI
+            "competition_score": hhi_score,  # Fall back to the fresh HHI; None (neutral in Step 7) when there is none
+            "competition_source": "hhi_fallback" if hhi_score is not None else "none",
             "ai_threat": "",
             "competition_reasoning": f"Assessment failed, using HHI default: {e}",
         }
 
 
 # Recency: a story loses half its weight every RECENCY_HALF_LIFE_DAYS (matches the
-# 5-day decay of one-time risk flags). Floor keeps old-but-relevant stories alive.
+# 5-day decay of one-time risk flags). Articles older than NEWS_MAX_AGE_DAYS and undated
+# articles are excluded before weighting, so the floor only matters inside the window.
 RECENCY_HALF_LIFE_DAYS = 4.0
 RECENCY_FLOOR = 0.05
-UNDATED_AGE_DAYS = 7.0
 # Company-issued wires are promotional; weigh them below independent reporting.
 WIRE_WEIGHT = 0.5
 WIRE_SOURCES = ("business wire", "businesswire", "globenewswire", "globe newswire",
                 "pr newswire", "prnewswire", "accesswire")
+# Industry HHI (Step 2 writes INDUSTRY_AVG items every run): older than this it is not used.
+# 7 days covers a long weekend plus one missed run.
+HHI_MAX_AGE_DAYS = 7
+
+
+def _now_utc() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def fresh_hhi_by_industry(items: list, now: datetime) -> dict:
+    """{industry: hhi_score} from INDUSTRY_AVG items whose last_updated is at most HHI_MAX_AGE_DAYS old."""
+    result = {}
+    for item in items:
+        industry, hhi = item.get("industry", ""), item.get("hhi_score")
+        updated = parse_utc_iso(item.get("last_updated"))
+        if not industry or hhi is None or updated is None:
+            continue
+        if 0 <= (now - updated).total_seconds() / 86400 <= HHI_MAX_AGE_DAYS:
+            result[industry] = int(hhi)
+    return result
 
 
 def _is_company_wire(article: dict) -> bool:
@@ -287,11 +311,19 @@ def _is_company_wire(article: dict) -> bool:
 def _article_weight(article: dict, now: datetime) -> float:
     """confidence x recency x source. Wires keep full weight when they carry a risk flag."""
     analysis = article["analysis"]
-    published = published_utc(article.get("published_at"))
-    age_days = UNDATED_AGE_DAYS if published is None else max(0.0, (now - published).total_seconds() / 86400)
+    age_days = max(0.0, article_age_days(article.get("published_at"), now))
     recency = max(RECENCY_FLOOR, 0.5 ** (age_days / RECENCY_HALF_LIFE_DAYS))
     source = WIRE_WEIGHT if _is_company_wire(article) and not analysis.get("risk_flags") else 1.0
     return analysis["confidence"] * recency * source
+
+
+def _exclusion(article: dict, now: datetime):
+    """Why an article cannot be scored: evidence_only, undated, stale, or None when it can."""
+    if article.get("evidence_only"):
+        return "evidence_only"
+    if article_age_days(article.get("published_at"), now) is None:
+        return "undated"
+    return None if is_fresh(article.get("published_at"), now, NEWS_MAX_AGE_DAYS) else "stale"
 
 
 def calculate_aggregate_sentiment(analyzed_articles: list, now: datetime = None) -> dict:
@@ -299,7 +331,8 @@ def calculate_aggregate_sentiment(analyzed_articles: list, now: datetime = None)
     Aggregate per-article sentiments into a single score for the stock.
 
     Weighting:
-    - Only relevant articles are counted
+    - Only relevant articles that are dated and at most NEWS_MAX_AGE_DAYS old are counted.
+      Others get analysis["excluded"] = "stale" | "undated" | "evidence_only" and counted False.
     - The same event reported twice counts once (near-duplicate titles within
       2 days; the more confident article is kept). Every analyzed article gets
       analysis["counted"] (and analysis["duplicate_of"] for dropped ones) set in place.
@@ -308,28 +341,49 @@ def calculate_aggregate_sentiment(analyzed_articles: list, now: datetime = None)
 
     sentiment_score = sum(sentiment x weight) / sum(weight).
     confidence = sum(weight x confidence) / sum(weight).
+    With no countable article both are 0.0 (neutral, no confidence), never a stale value.
 
     Returns:
-        Dict with aggregate sentiment score and breakdown
+        Dict with aggregate sentiment score and breakdown, `as_of` (New York date of the
+        computation), `max_age_days` and `newest_article_at` (publish time of the newest counted article).
     """
-    now = now or datetime.now(timezone.utc)
-    relevant_articles = [a for a in analyzed_articles if a["analysis"]["relevant"]]
+    now = now or _now_utc()
+    excluded_stale = excluded_undated = 0
+    eligible = []
+    for article in analyzed_articles:
+        analysis = article["analysis"]
+        reason = _exclusion(article, now)
+        analysis.pop("excluded", None)
+        if reason:
+            analysis["excluded"] = reason
+            excluded_stale += reason == "stale"
+            excluded_undated += reason == "undated"
+        elif analysis["relevant"]:
+            eligible.append(article)
 
-    kept, dropped = dedupe_articles(relevant_articles, near_duplicates=True)
+    kept, dropped = dedupe_articles(eligible, near_duplicates=True)
     kept_ids = {id(a) for a in kept}
     for article in analyzed_articles:
         analysis = article["analysis"]
         analysis["counted"] = id(article) in kept_ids
-        if analysis["relevant"] and not analysis["counted"]:
+        if id(article) in {id(a) for a in eligible} and not analysis["counted"]:
             analysis["duplicate_of"] = dropped.get(article.get("title", ""), "")
 
-    if not relevant_articles:
+    base = {
+        "article_count": sum(1 for a in analyzed_articles if not a.get("evidence_only")),
+        "excluded_stale": excluded_stale,
+        "excluded_undated": excluded_undated,
+        "as_of": new_york_date(now),
+        "max_age_days": NEWS_MAX_AGE_DAYS,
+    }
+    if not eligible:
         return {
+            **base,
             "sentiment_score": 0.0,
             "confidence": 0.0,
-            "article_count": len(analyzed_articles),
             "relevant_count": 0,
             "scored_count": 0,
+            "newest_article_at": None,
             "risk_flags": [],
             "risk_flags_with_dates": [],
             "positive_count": 0,
@@ -337,16 +391,20 @@ def calculate_aggregate_sentiment(analyzed_articles: list, now: datetime = None)
             "neutral_count": 0,
         }
 
-    # Risk flags come from ALL relevant articles: a duplicate must not hide a flag.
+    # Risk flags come from ALL eligible relevant articles: a duplicate must not hide a flag.
+    # Each flag keeps its earliest and its newest article date (the ledger expires on the newest).
     all_risk_flags = []
-    risk_flag_dates = {}  # flag → earliest article publication date
-    for article in relevant_articles:
+    risk_flag_dates = {}    # flag -> earliest article publication date
+    risk_flag_latest = {}   # flag -> newest article publication date
+    for article in eligible:
         published = published_utc(article.get("published_at"))
         pub_date = published.strftime("%Y-%m-%d") if published else ""
         for flag in article["analysis"].get("risk_flags", []):
             all_risk_flags.append(flag)
             if flag not in risk_flag_dates or (pub_date and pub_date < risk_flag_dates[flag]):
                 risk_flag_dates[flag] = pub_date
+            if pub_date > risk_flag_latest.get(flag, ""):
+                risk_flag_latest[flag] = pub_date
 
     total_weight = 0.0
     weighted_sentiment = 0.0
@@ -369,25 +427,33 @@ def calculate_aggregate_sentiment(analyzed_articles: list, now: datetime = None)
     aggregate_score = weighted_sentiment / total_weight if total_weight > 0 else 0.0
     aggregate_confidence = weighted_confidence / total_weight if total_weight > 0 else 0.0
 
-    # Deduplicate risk flags, attach earliest article date
+    # Deduplicate risk flags, attach earliest and newest article date
     unique_flags = list(set(all_risk_flags))
     risk_flags_with_dates = [
-        {"flag": f, "article_date": risk_flag_dates.get(f, "")}
+        {"flag": f, "article_date": risk_flag_dates.get(f, ""), "latest_article_date": risk_flag_latest.get(f, "")}
         for f in unique_flags
     ]
+    newest = max(kept, key=lambda a: published_utc(a.get("published_at")))
 
     return {
+        **base,
         "sentiment_score": round(aggregate_score, 3),
         "confidence": round(aggregate_confidence, 3),
-        "article_count": len(analyzed_articles),
-        "relevant_count": len(relevant_articles),
+        "relevant_count": len(eligible),
         "scored_count": len(kept),
+        "newest_article_at": newest.get("published_at"),
         "risk_flags": unique_flags,
         "risk_flags_with_dates": risk_flags_with_dates,
         "positive_count": positive,
         "negative_count": negative,
         "neutral_count": neutral,
     }
+
+
+def _evidence_article(article: dict) -> dict:
+    """An evidence_only article carries a not-scored analysis so every consumer sees the same shape."""
+    return {**article, "analysis": {"relevant": False, "sentiment": 0.0, "confidence": 0.0, "summary": "",
+                                    "risk_flags": [], "excluded": "evidence_only", "counted": False}}
 
 
 def handler(event, context):
@@ -402,7 +468,7 @@ def handler(event, context):
     """
     from pipeline_io import read_pipeline_input, write_pipeline_output
 
-    start_time = datetime.now(timezone.utc)
+    start_time = _now_utc()
     print(f"Starting sentiment analysis at {start_time.isoformat()}")
 
     # Read input from S3 if needed (Step Functions payload limit workaround)
@@ -429,14 +495,12 @@ def handler(event, context):
             response = table.scan(
                 FilterExpression="begins_with(PK, :pk)",
                 ExpressionAttributeValues={":pk": "INDUSTRY_AVG#"},
-                ProjectionExpression="industry, hhi_score",
+                ProjectionExpression="industry, hhi_score, last_updated",
             )
-            for item in response.get("Items", []):
-                industry = item.get("industry", "")
-                hhi = item.get("hhi_score")
-                if industry and hhi is not None:
-                    hhi_by_industry[industry] = int(hhi)
-            print(f"  Loaded HHI scores for {len(hhi_by_industry)} industries")
+            items = response.get("Items", [])
+            hhi_by_industry = fresh_hhi_by_industry(items, start_time)
+            print(f"  Loaded HHI scores for {len(hhi_by_industry)} industries "
+                  f"({len(items)} items, ignoring those older than {HHI_MAX_AGE_DAYS} days)")
         except Exception as e:
             print(f"  Warning: Could not load HHI scores: {e}")
 
@@ -457,12 +521,16 @@ def handler(event, context):
         symbol = stock.get("symbol", "?")
         company_name = stock.get("company_name", symbol)
         articles = stock.get("articles", [])
+        # Older earnings texts kept only for the guidance extraction are not analysed or scored.
+        evidence = [a for a in articles if a.get("evidence_only")]
+        articles = [a for a in articles if not a.get("evidence_only")]
 
         if not articles:
             competition = assess_competition(stock, [], model_id)
             stocks_with_sentiment.append({
                 **stock,
-                "sentiment": calculate_aggregate_sentiment([]),
+                "articles": [_evidence_article(a) for a in evidence],
+                "sentiment": calculate_aggregate_sentiment([], now=start_time),
                 "competition": competition,
             })
             continue
@@ -480,7 +548,8 @@ def handler(event, context):
                 total_articles_analyzed += 1
 
         # Calculate aggregate sentiment for this stock
-        aggregate = calculate_aggregate_sentiment(analyzed_articles)
+        analyzed_articles += [_evidence_article(a) for a in evidence]
+        aggregate = calculate_aggregate_sentiment(analyzed_articles, now=start_time)
 
         # Assess competitive landscape (one call per stock)
         competition = assess_competition(stock, analyzed_articles, model_id)

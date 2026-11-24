@@ -5,6 +5,8 @@ Bug: persist_to_dynamodb stored articles[:10] in Bedrock completion order, so
 the dashboard could show old or irrelevant articles and drop the newest ones
 (MU had 27). The stock score is computed upstream from ALL articles.
 """
+from datetime import datetime, timezone
+
 import boto3
 import pytest
 
@@ -65,10 +67,12 @@ def test_empty_and_small_inputs():
 @pytest.mark.integration
 def test_persist_stores_scored_flags_and_score_uses_all_articles(dynamodb_table, monkeypatch):
     monkeypatch.setattr(sc, "dynamodb", boto3.resource("dynamodb", region_name="us-east-2"))
+    frozen = datetime(2026, 11, 13, 12, 0, tzinfo=timezone.utc)      # articles are dated Nov 1-12: all inside 14 days
+    monkeypatch.setattr(sc, "_now_utc", lambda: frozen)
     arts = [art(i, 1 + i % 28) for i in range(12)]
     arts[4]["analysis"]["relevant"] = False
     # the sentiment block comes from ALL 12 articles, computed upstream
-    agg = sa.calculate_aggregate_sentiment(arts)
+    agg = sa.calculate_aggregate_sentiment(arts, now=frozen)
     assert agg["article_count"] == 12
     stock = {"symbol": "MU", "passes_screen": True, "sentiment": agg, "articles": arts}
     sc.persist_to_dynamodb([stock], "2026-11-06")

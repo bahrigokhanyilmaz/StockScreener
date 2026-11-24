@@ -7,7 +7,7 @@ A value stock screening application that combines fundamental financial analysis
 1. **Scans the entire US stock market** — SEC EDGAR provides financials for ~5,097 companies in ~10 API calls
 2. **Two-pass filtering** — Pre-screen (EDGAR metrics) narrows to a few hundred, price-dependent checks leave ~30, then FMP enrichment and the full screen (missing data = fail) leave the final picks
 3. **Fetches news** — Recent articles from ~10,000 sources per passing stock (TickerTick)
-4. **Analyzes sentiment** — Claude AI (Bedrock Haiku 4.5) scores each article and detects risk flags. Recent articles weigh more (4-day half-life), repeated coverage of one event counts once, and company press releases weigh half
+4. **Analyzes sentiment** — Claude AI (Bedrock Haiku 4.5) scores each article and detects risk flags. Only dated articles at most 14 days old are fetched into the score; with none, sentiment is neutral (0) with no confidence, and the UI shows each article's age. Recent articles weigh more (4-day half-life), repeated coverage of one event counts once, and company press releases weigh half
    A price-vs-news flag warns when positive sentiment meets a sharp 3-day drop (advisory only)
    After earnings, one Claude call reads the transcript or release and extracts the guidance (vs prior, vs consensus, margin, demand, pull-forward); a negative reading lowers the score by up to 15 points, fading over 30 days
    Analyst downgrades, price-target cuts and falling EPS estimates in the last 30 days also adjust the score (see below)
@@ -76,7 +76,7 @@ Base URL: `https://kw8mlahpj2.execute-api.us-east-2.amazonaws.com/prod`
 | GET | /stocks | All tracked stocks with scores and metrics |
 | GET | /stocks/{ticker} | Full stock detail (profile, fundamentals, sentiment) |
 | GET | /stocks/{ticker}/history | Score history time series |
-| GET | /stocks/{ticker}/news | Live news articles (from TickerTick) |
+| GET | /stocks/{ticker}/news | Analyzed articles from the last 14 days (stored by Step 7), or live TickerTick news inside the same window; response carries `as_of` and `max_age_days` |
 | POST | /stocks/{ticker}/track | Manually track a stock |
 | DELETE | /stocks/{ticker}/track | Stop tracking |
 | GET | /pipeline/status | Pipeline summary (active/grace counts) |

@@ -46,11 +46,16 @@ from market_time import (
     new_york_date, new_york_dt, parse_utc_iso,
 )
 from guidance_penalty import guidance_is_current, guidance_penalty
-from news_text import published_utc
+from news_text import NEWS_MAX_AGE_DAYS, is_fresh, published_utc
 from price_signals import news_price_divergence
 
 # DynamoDB client
 dynamodb = boto3.resource("dynamodb")
+
+
+def _now_utc() -> datetime:
+    return datetime.now(timezone.utc)
+
 
 # SSM client for API keys
 ssm_client = boto3.client("ssm")
@@ -480,8 +485,10 @@ UNCERTAIN_FLAGS = {"SEC_investigation", "fraud_allegation", "accounting_irregula
 # Flags for one-time events — penalty decays over 5 days (market prices it in)
 ONE_TIME_FLAGS = {"management_departure", "product_recall", "revenue_risk"}
 
-# Days after last_seen before a flag is removed from the ledger entirely
-FLAG_EXPIRY_DAYS = 14
+# A flag is removed from the ledger FLAG_EXPIRY_DAYS after the publish date of its newest article
+# (`last_article_date`), so no penalty rests on news older than the 14-day scoring window.
+# Legacy entries without that date keep the old rule: FLAG_EXPIRY_DAYS after last_seen.
+FLAG_EXPIRY_DAYS = NEWS_MAX_AGE_DAYS
 
 # Days over which one-time event penalties decay to zero
 DECAY_DAYS = 5
@@ -525,9 +532,11 @@ def build_risk_flag_ledger(new_flags: list, existing_ledger: list, today: str) -
         if isinstance(flag_entry, dict):
             flag_name = flag_entry.get("flag", "")
             article_date = flag_entry.get("article_date", "") or today
+            latest_article_date = flag_entry.get("latest_article_date", "") or article_date
         else:
             flag_name = flag_entry
             article_date = today
+            latest_article_date = today
 
         if not flag_name:
             continue
@@ -536,6 +545,8 @@ def build_risk_flag_ledger(new_flags: list, existing_ledger: list, today: str) -
             # Re-confirmed: update last_seen and increment days_active
             ledger_map[flag_name]["last_seen"] = today
             ledger_map[flag_name]["days_active"] = ledger_map[flag_name].get("days_active", 0) + 1
+            if latest_article_date > ledger_map[flag_name].get("last_article_date", ""):
+                ledger_map[flag_name]["last_article_date"] = latest_article_date
             # Update first_seen if article_date is earlier
             if article_date < ledger_map[flag_name].get("first_seen", today):
                 ledger_map[flag_name]["first_seen"] = article_date
@@ -545,15 +556,16 @@ def build_risk_flag_ledger(new_flags: list, existing_ledger: list, today: str) -
                 "flag": flag_name,
                 "first_seen": article_date,
                 "last_seen": today,
+                "last_article_date": latest_article_date,
                 "days_active": 1,
             }
-
-    # Remove expired flags (not seen in 14+ days)
+    # Remove flags whose newest article is more than 14 days old (legacy: last_seen more than 14 days ago)
     result = []
     for entry in ledger_map.values():
-        last_seen_dt = datetime.strptime(entry["last_seen"], "%Y-%m-%d")
-        days_since_last_seen = (today_dt - last_seen_dt).days
-        if days_since_last_seen <= FLAG_EXPIRY_DAYS:
+        evidence_date = entry.get("last_article_date") or entry["last_seen"]
+        days_since_evidence = (today_dt - datetime.strptime(evidence_date, "%Y-%m-%d")).days
+        days_since_last_seen = (today_dt - datetime.strptime(entry["last_seen"], "%Y-%m-%d")).days
+        if days_since_evidence <= FLAG_EXPIRY_DAYS:
             entry["days_since_last_seen"] = days_since_last_seen
             result.append(entry)
 
@@ -650,7 +662,9 @@ def calculate_investability_score(stock: dict, existing_ledger: list, today: str
     sentiment_score = sentiment_data.get("sentiment_score", 0.0)
     sentiment_confidence = sentiment_data.get("confidence", 0.0)
     competition_data = stock.get("competition", {})
-    competition_score = competition_data.get("competition_score", 3)  # Default 3 (middle)
+    competition_score = competition_data.get("competition_score")
+    if competition_score is None:
+        competition_score = 3  # no fresh HHI and no assessment: neutral (competition_normalized 50), labelled in competition_source
 
     w_fundamental = float(os.environ.get("FUNDAMENTAL_WEIGHT", "0.6"))
     w_sentiment = float(os.environ.get("SENTIMENT_WEIGHT", "0.25"))
@@ -828,13 +842,16 @@ def attach_news_price_divergence(scored_stocks: list, table) -> None:
 UNSCORED_SNIPPET_CHARS = 240
 
 
-def select_articles_to_store(articles: list, limit: int = 10) -> list:
+def select_articles_to_store(articles: list, limit: int = 10, now=None) -> list:
     """
     Pick the articles to persist: scored ones (relevant and counted once) first,
     newest first, then the rest newest first; the chosen set is returned newest
-    first. The stock's sentiment is computed from ALL articles upstream, so this
-    only decides what the dashboard can show.
+    first. With `now`, articles that are undated, older than NEWS_MAX_AGE_DAYS or
+    evidence_only are dropped first, so the stored list holds only what the score could use.
     """
+    if now is not None:
+        articles = [a for a in articles
+                    if not a.get("evidence_only") and is_fresh(a.get("published_at"), now, NEWS_MAX_AGE_DAYS)]
     def is_scored(a):
         analysis = a.get("analysis") or {}
         return bool(analysis.get("relevant", True)) and analysis.get("counted", True) is not False
@@ -928,7 +945,8 @@ def persist_to_dynamodb(scored_stocks: list, today: str):
             if not symbol:
                 continue
 
-            now_iso = datetime.now(timezone.utc).isoformat()
+            now_dt = _now_utc()
+            now_iso = now_dt.isoformat()
             first_tracked = first_tracked_dates.get(symbol, today)
 
             # Estimate snapshot: always a full map (None fields when never enriched).
@@ -959,6 +977,9 @@ def persist_to_dynamodb(scored_stocks: list, today: str):
                 "fundamental_score": stock.get("fundamental_score"),
                 "sentiment_score": stock.get("sentiment", {}).get("sentiment_score"),
                 "sentiment_confidence": stock.get("sentiment", {}).get("confidence"),
+                "sentiment_as_of": stock.get("sentiment", {}).get("as_of"),
+                "sentiment_max_age_days": stock.get("sentiment", {}).get("max_age_days"),
+                "sentiment_newest_article_at": stock.get("sentiment", {}).get("newest_article_at"),
                 "risk_flags": stock.get("risk_ledger", []),
                 "passes_screen": stock.get("passes_screen", False),
                 # All screener filter metrics (must match screener-filters.json keys)
@@ -1015,6 +1036,8 @@ def persist_to_dynamodb(scored_stocks: list, today: str):
                 "competition_score": stock.get("competition", {}).get("competition_score"),
                 "competition_reasoning": stock.get("competition", {}).get("competition_reasoning", ""),
                 "ai_threat": stock.get("competition", {}).get("ai_threat", ""),
+                "competition_as_of": stock.get("sentiment", {}).get("as_of") or new_york_date(now_dt),
+                "competition_source": stock.get("competition", {}).get("competition_source"),
                 "news_price_divergence": stock.get("news_price_divergence"),
                 "guidance_signal": stock.get("guidance_signal"),
                 "sentiment_scored_count": stock.get("sentiment", {}).get("scored_count"),
@@ -1103,38 +1126,40 @@ def persist_to_dynamodb(scored_stocks: list, today: str):
             ))
 
             # Item 4: Analyzed articles (with per-article sentiment + risk flags)
+            # Always rewritten, even when empty: yesterday's list must not outlive a run with no fresh news.
             articles = stock.get("articles", [])
-            if articles:
-                # Store compact version: title, url, source, published_at, sentiment, risk_flags
-                analyzed_articles = []
-                for article in select_articles_to_store(articles, 10):
-                    analysis = article.get("analysis", {})
-                    scored = bool(analysis.get("relevant", True)) and analysis.get("counted", True) is not False
-                    analyzed_articles.append({
-                        "title": article.get("title", ""),
-                        "url": article.get("url", ""),
-                        "source": article.get("source", ""),
-                        "published_at": article.get("published_at", 0),
-                        "sentiment": analysis.get("sentiment", 0),
-                        "confidence": analysis.get("confidence", 0),
-                        "relevant": analysis.get("relevant", True),
-                        "scored": scored,
-                        "duplicate_of": analysis.get("duplicate_of", ""),
-                        "risk_flags": analysis.get("risk_flags", []),
-                        "summary": analysis.get("summary", ""),
-                    })
-                    if not scored:
-                        # The model summary of an unscored article can be misleading; the UI shows the raw text instead
-                        analyzed_articles[-1]["snippet"] = (article.get("description") or "")[:UNSCORED_SNIPPET_CHARS]
-                articles_item = {
-                    "PK": f"STOCK#{symbol}",
-                    "SK": "ARTICLES",
-                    "symbol": symbol,
-                    "articles": analyzed_articles,
-                    "article_count": len(analyzed_articles),
-                    "last_updated": now_iso,
-                }
-                batch.put_item(Item=_to_decimal(articles_item))
+            # Store compact version: title, url, source, published_at, sentiment, risk_flags
+            analyzed_articles = []
+            for article in select_articles_to_store(articles, 10, now=now_dt):
+                analysis = article.get("analysis", {})
+                scored = bool(analysis.get("relevant", True)) and analysis.get("counted", True) is not False
+                analyzed_articles.append({
+                    "title": article.get("title", ""),
+                    "url": article.get("url", ""),
+                    "source": article.get("source", ""),
+                    "published_at": article.get("published_at", 0),
+                    "sentiment": analysis.get("sentiment", 0),
+                    "confidence": analysis.get("confidence", 0),
+                    "relevant": analysis.get("relevant", True),
+                    "scored": scored,
+                    "duplicate_of": analysis.get("duplicate_of", ""),
+                    "risk_flags": analysis.get("risk_flags", []),
+                    "summary": analysis.get("summary", ""),
+                })
+                if not scored:
+                    # The model summary of an unscored article can be misleading; the UI shows the raw text instead
+                    analyzed_articles[-1]["snippet"] = (article.get("description") or "")[:UNSCORED_SNIPPET_CHARS]
+            articles_item = {
+                "PK": f"STOCK#{symbol}",
+                "SK": "ARTICLES",
+                "symbol": symbol,
+                "articles": analyzed_articles,
+                "article_count": len(analyzed_articles),
+                "as_of": stock.get("sentiment", {}).get("as_of") or new_york_date(now_dt),
+                "max_age_days": NEWS_MAX_AGE_DAYS,
+                "last_updated": now_iso,
+            }
+            batch.put_item(Item=_to_decimal(articles_item))
 
             written += 1
 

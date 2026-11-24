@@ -6,6 +6,7 @@ fields through. Real HLIO bars/articles are used as fixtures.
 """
 import json
 import os
+from datetime import datetime, timezone
 from decimal import Decimal
 
 import boto3
@@ -33,6 +34,7 @@ def env(dynamodb_table, monkeypatch):
     monkeypatch.setenv("DATA_TABLE_NAME", "stock-screener-data")
     monkeypatch.setattr(api, "dynamodb", boto3.resource("dynamodb", region_name="us-east-2"))
     monkeypatch.setattr(api, "TABLE_NAME", "stock-screener-data")
+    monkeypatch.setattr(api, "_now_utc", lambda: datetime(2026, 11, 6, 22, 0, tzinfo=timezone.utc))
     return dynamodb_table
 
 
@@ -103,7 +105,8 @@ def test_api_passes_divergence_and_article_flags_through(env):
         "sentiment_scored_count": 2, "sentiment_article_count": 6}))
     env.put_item(Item=_dec({
         "PK": "STOCK#HLIO", "SK": "ARTICLES", "symbol": "HLIO",
-        "articles": [{"title": "t", "scored": False, "duplicate_of": "u", "relevant": True}]}))
+        "articles": [{"title": "t", "scored": False, "duplicate_of": "u", "relevant": True,
+                      "published_at": "2026-11-05 10:00:00"}]}))
     stock = json.loads(api.get_stock_detail("hlio")["body"])["stock"]
     assert stock["news_price_divergence"]["return_3d"] == -0.3067
     assert stock["sentiment_scored_count"] == 2 and stock["sentiment_article_count"] == 6

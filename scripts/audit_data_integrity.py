@@ -27,6 +27,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(
 from market_time import (  # noqa: E402
     is_bar_final, latest_final_session_date, new_york_date, parse_utc_iso, previous_weekday,
 )
+from news_text import NEWS_MAX_AGE_DAYS, article_age_days, published_utc  # noqa: E402
+
+# A stored as-of date older than this is stale. 4 days = a long weekend (Fri run, Tue close) with no missed run.
+NEWS_AS_OF_MAX_DAYS = 4
 
 
 def _f(v):
@@ -231,6 +235,78 @@ def audit_tracked_stocks(latest_items, today=None, price_bars_by_symbol=None, no
     return issues
 
 
+def _to_date(value):
+    """date from 'YYYY-MM-DD' or an ISO timestamp; None when unparseable."""
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).date()
+    except ValueError:
+        return None
+
+
+def audit_news(latest_items, articles_by_symbol, today=None):
+    """
+    News, sentiment, competition and risk-flag staleness (round 3, section C). Pure function.
+    latest_items: LATEST items. articles_by_symbol: {symbol: ARTICLES item or None}.
+    Checks (HIGH/MED gate the audit):
+      - sentiment_as_of and competition_as_of present and at most NEWS_AS_OF_MAX_DAYS old;
+      - a stored article is dated and was at most NEWS_MAX_AGE_DAYS old when the item was written
+        (the item ages after the write; that alone is not a violation);
+      - the ARTICLES item itself was written at most NEWS_AS_OF_MAX_DAYS ago;
+      - sentiment is neutral (0, confidence 0) when no fresh article was scored;
+      - the stored list holds a scored article whenever scored_count > 0;
+      - every risk-flag ledger entry rests on an article at most NEWS_MAX_AGE_DAYS old at write time.
+    """
+    today = today or datetime.now(timezone.utc).date()
+    issues = []
+
+    def flag(sym, sev, msg):
+        issues.append({"severity": sev, "symbol": sym, "message": msg})
+
+    for s in latest_items:
+        sym = s.get("symbol")
+        for field in ("sentiment_as_of", "competition_as_of"):
+            d = _to_date(s.get(field))
+            if d is None:
+                flag(sym, "MED", f"{field} missing (row written before as-of dates, or never refreshed)")
+            elif (today - d).days > NEWS_AS_OF_MAX_DAYS:
+                flag(sym, "MED", f"{field} stale: {d}")
+        written = _to_date(s.get("last_updated")) or today
+        for entry in (s.get("risk_flags") or []):
+            if not isinstance(entry, dict):
+                continue
+            evidence = _to_date(entry.get("last_article_date"))
+            if evidence is not None and (written - evidence).days > NEWS_MAX_AGE_DAYS:
+                flag(sym, "MED", f"risk flag {entry.get('flag')} rests on an article from {evidence} "
+                                 f"(older than {NEWS_MAX_AGE_DAYS} days at write time)")
+        scored = s.get("sentiment_scored_count")
+        score, conf = _f(s.get("sentiment_score")) or 0.0, _f(s.get("sentiment_confidence")) or 0.0
+        if (score != 0.0 or conf != 0.0) and not scored:
+            flag(sym, "HIGH", f"sentiment {score} (confidence {conf}) with no scored fresh article: "
+                              f"stale news is being used as current")
+        item = articles_by_symbol.get(sym)
+        if item is None:
+            if scored:
+                flag(sym, "MED", f"ARTICLES item missing but sentiment_scored_count={scored}")
+            continue
+        item_written = _to_date(item.get("last_updated"))
+        if item_written is None or (today - item_written).days > NEWS_AS_OF_MAX_DAYS:
+            flag(sym, "MED", f"ARTICLES last_updated stale: {item_written}")
+        stored = item.get("articles") or []
+        for a in stored:
+            written_dt = parse_utc_iso(item.get("last_updated"))
+            age = article_age_days(a.get("published_at"), written_dt) if written_dt else None
+            if published_utc(a.get("published_at")) is None:
+                flag(sym, "MED", f"stored article is undated: {str(a.get('title'))[:60]}")
+            elif age is not None and age > NEWS_MAX_AGE_DAYS:
+                flag(sym, "MED", f"stored article older than {NEWS_MAX_AGE_DAYS} days at write time "
+                                 f"({age:.0f} days): {str(a.get('title'))[:60]}")
+        if scored and not any(a.get("scored") for a in stored):
+            flag(sym, "HIGH", f"sentiment_scored_count={scored} but no stored article is marked scored")
+    return issues
+
+
 def _scan(table, **kw):
     r = table.scan(**kw); items = r.get("Items", [])
     while r.get("LastEvaluatedKey"):
@@ -274,6 +350,9 @@ def main():
                                "last_final_date": ph.get("last_final_date")}
     issues = audit_tracked_stocks(latest, price_bars_by_symbol=price_bars,
                                   price_meta_by_symbol=price_meta)
+    articles = {s.get("symbol"): table.get_item(Key={"PK": f"STOCK#{s.get('symbol')}", "SK": "ARTICLES"}).get("Item")
+                for s in latest}
+    issues += audit_news(latest, articles)
     orphans = find_orphans(table)
 
     if as_json:

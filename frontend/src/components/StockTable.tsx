@@ -385,7 +385,7 @@ export default function StockTable({ stocks, trends, ownedSymbols, industryAvera
                   })()}
                 </td>
                 <td className="signals-cell"><SignalsCell stock={stock} /></td>
-                <td className="comp-cell" title={`${stock.ai_threat ? `AI threat: ${stock.ai_threat}\n` : ''}${stock.competition_reasoning || ''}`}>
+                <td className="comp-cell" title={`${stock.ai_threat ? `AI threat: ${stock.ai_threat}\n` : ''}${stock.competition_reasoning || ''}${stock.competition_as_of ? `\nAs of ${stock.competition_as_of}${stock.competition_source === 'hhi_fallback' ? ' (model call failed: industry HHI only)' : ''}` : ''}`}>
                   {stock.competition_score != null ? (
                     <span className={`comp-badge comp-${stock.competition_score}`}>
                       {stock.hhi_score != null && stock.hhi_score !== stock.competition_score

@@ -53,6 +53,33 @@ def published_utc(value):
     return None
 
 
+# Freshness. Numbers and the measurement behind them: .agents/tasks/task-data-input-audit-fixes/r3-findings.md
+# ("C-news"). An article older than NEWS_MAX_AGE_DAYS is neither scored nor stored: at the 4-day recency
+# half-life its weight is 0.088 at 14 days, and the 0.05 floor would otherwise keep it in the score for
+# ever. Earnings-titled articles of a detected event stay available to the guidance extraction up to
+# EVENT_EVIDENCE_MAX_AGE_DAYS (the guidance penalty decays to 0 on day 30) but are never scored.
+NEWS_MAX_AGE_DAYS = 14
+EVENT_EVIDENCE_MAX_AGE_DAYS = 30
+# A timestamp up to a day ahead is clock skew; further ahead is a bad date.
+FUTURE_SKEW_HOURS = 24
+
+
+def article_age_days(published_at, now: datetime):
+    """Age in days of an article at `now`, or None when it has no parseable date."""
+    published = published_utc(published_at)
+    if published is None:
+        return None
+    return (now - published).total_seconds() / 86400
+
+
+def is_fresh(published_at, now: datetime, max_age_days: float = NEWS_MAX_AGE_DAYS) -> bool:
+    """True when the article is dated, not further in the future than the skew, and at most `max_age_days` old."""
+    age = article_age_days(published_at, now)
+    if age is None:
+        return False
+    return -FUTURE_SKEW_HOURS / 24 <= age <= max_age_days
+
+
 def _confidence(article: dict) -> float:
     c = (article.get("analysis") or {}).get("confidence")
     return float(c) if isinstance(c, (int, float)) and not isinstance(c, bool) else 0.0

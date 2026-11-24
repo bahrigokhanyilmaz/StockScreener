@@ -75,6 +75,11 @@ export interface Stock {
   sentiment_score: number | null;
   sentiment_confidence: number | null;
   sentiment_scored_count?: number | null;
+  sentiment_as_of?: string | null;
+  sentiment_max_age_days?: number | null;
+  sentiment_newest_article_at?: string | null;
+  competition_as_of?: string | null;
+  competition_source?: string | null;
   sentiment_article_count?: number | null;
   news_price_divergence?: NewsPriceDivergence | null;
   guidance_signal?: GuidanceSignal | null;
@@ -176,7 +181,7 @@ export interface NewsArticle {
   description: string;
   url: string;
   source: string;
-  published_at: number;
+  published_at: number | string;
   sentiment?: number;
   confidence?: number;
   risk_flags?: string[];
@@ -188,7 +193,7 @@ export interface NewsArticle {
   snippet?: string;
 }
 
-export async function getStockNews(ticker: string): Promise<{ articles: NewsArticle[]; count: number }> {
+export async function getStockNews(ticker: string): Promise<{ articles: NewsArticle[]; count: number; as_of?: string | null; max_age_days?: number }> {
   return fetchJson(`/stocks/${ticker}/news`);
 }
 

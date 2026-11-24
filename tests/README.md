@@ -40,6 +40,7 @@ Frontend only: `cd frontend && npm test` (Vitest, `frontend/src/__tests__/`: `ut
 | `test_news_select.py` | TickerTick company filter (real HLIO feed), earnings-event detection, call plan, article cap |
 | `test_news_contracts.py` | Recorded HLIO/INTU/YALA responses: 30-day guidance window vs 7-day trigger, FMP batch starvation, title-only items, TickerTick paging (`last`), API fallback company filter, competition clamp, EDGAR annual-row end-date validation, news_select/news_text vendoring |
 | `test_backfill_guidance.py` | `scripts/backfill_guidance.py`: dry run writes nothing, conditional write, cap, symbols filter, before-close refusal |
+| `test_news_freshness.py` | Round 3 C (time frozen at 2026-11-22): 14-day window and boundaries, undated/future articles, `split_by_freshness` (FMP + TickerTick, evidence-only), sentiment neutral with no fresh article, stale-positive regression, HHI age, competition source, ARTICLES rewritten when empty, risk-flag evidence age, API window, `audit_news` |
 | `test_news_fetcher_budget.py` | Step 5 handler: HLIO end to end, n=50, 45-call cap, start-to-start pacing, 420 s budget, remaining-time guard, UTC timestamps |
 | `test_guidance.py` | Guidance parser (fences, invalid JSON, NaN, enum + evidence gating), input builder (real HLIO transcript), idempotency, cap/priority, fake-Bedrock extraction, handler wiring |
 | `test_guidance_penalty.py` | Component points, cap 15, confidence, 30-day decay, verdict gating, score stays in [0,100], no bonus |

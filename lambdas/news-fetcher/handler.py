@@ -37,8 +37,8 @@ import boto3
 from market_time import new_york_date
 from news_select import (EVENT_WINDOW_DAYS, GUIDANCE_WINDOW_DAYS, cap_articles, detect_earnings_event,
                          filter_company_articles, is_title_evidence, needs_older_page, newest_date,
-                         plan_tickertick_calls)
-from news_text import dedupe_articles
+                         plan_tickertick_calls, split_by_freshness)
+from news_text import EVENT_EVIDENCE_MAX_AGE_DAYS, NEWS_MAX_AGE_DAYS, dedupe_articles, normalize_title, published_utc
 
 # AWS clients
 s3_client = boto3.client("s3")
@@ -59,8 +59,9 @@ TT_PHASE_BUDGET_S = 420
 TT_MIN_REMAINING_MS = 150_000
 # n=6 never reached the earnings items (HLIO: newest 6 were wrong-company noise); n=50 reaches back ~2 weeks.
 TT_FEED_SIZE = 50
-# 30 days = the guidance-penalty window; a 14-day cutoff dropped earnings coverage still inside it.
-TT_MAX_AGE_DAYS = 30
+# 30 days = the guidance-penalty window: event detection and guidance evidence look this far back.
+# Scoring uses the 14-day window (news_text.NEWS_MAX_AGE_DAYS), applied after the merge.
+TT_MAX_AGE_DAYS = EVENT_EVIDENCE_MAX_AGE_DAYS
 TT_MIN_DESCRIPTION_CHARS = 40
 # A page whose 50 stories all fall in the newest 2 days hides older stories; `last=<last_id>` returns them.
 TT_MAX_EXTRA_PAGES = 2
@@ -242,6 +243,10 @@ def load_latest_signals(table, symbols: list[str]) -> dict[str, dict]:
     return signals
 
 
+def _now_utc() -> datetime:
+    return datetime.now(timezone.utc)
+
+
 def _remaining_ms(context) -> float:
     getter = getattr(context, "get_remaining_time_in_millis", None)
     return getter() if getter else float("inf")
@@ -308,7 +313,7 @@ def handler(event, context):
     """
     from pipeline_io import read_pipeline_input, write_pipeline_output
 
-    start_time = datetime.now(timezone.utc)
+    start_time = _now_utc()
     print(f"Starting news fetch at {start_time.isoformat()}")
 
     # Read input from S3 if needed (Step Functions payload limit workaround)
@@ -437,7 +442,8 @@ def handler(event, context):
 
     candidates = [{
         "symbol": sym,
-        "fmp_count": len(all_fetched.get(sym, [])),
+        # Coverage means articles that can still be scored: stale FMP rows do not count
+        "fmp_count": len(split_by_freshness(all_fetched.get(sym, []), start_time, has_event=False)[0]),
         "earnings_event": trigger[sym],
         "pending_event": pending_event(sym),
         "divergence": bool(signals.get(sym, {}).get("news_price_divergence")),
@@ -489,18 +495,33 @@ def handler(event, context):
         print(f"    {sym}: TickerTick {len(tt_articles)} stories, {n_recent} about the company, "
               f"{n_usable} usable")
     print(f"  TickerTick calls: planned {len(selected)} stocks, made {calls_made} calls")
-    # Build output
+    # Build output. The published_at filter runs here, for FMP and TickerTick articles alike and
+    # before sentiment: undated and older-than-window articles never leave this step.
+    dropped = {"stale": 0, "undated": 0, "evidence_only": 0}
     for symbol in symbols:
         stock_data = stock_by_symbol.get(symbol, {})
-        deduped, _ = dedupe_articles(all_fetched.get(symbol, []), stock_data.get("company_name", ""), symbol)
-        articles = cap_articles(deduped, MAX_ARTICLES_PER_STOCK)
-        total_articles += len(articles)
-
+        name = stock_data.get("company_name", "")
         event = events.get(symbol)
+        fresh, evidence, stats = split_by_freshness(all_fetched.get(symbol, []), start_time, has_event=bool(event))
+        deduped, _ = dedupe_articles(fresh, name, symbol)
+        fresh_titles = {normalize_title(a.get("title", ""), name, symbol) for a in deduped}
+        evidence, _ = dedupe_articles(evidence, name, symbol)
+        evidence = [a for a in evidence if normalize_title(a.get("title", ""), name, symbol) not in fresh_titles]
+        articles = cap_articles(deduped + evidence, MAX_ARTICLES_PER_STOCK)
+        total_articles += len(articles)
+        for key in dropped:
+            dropped[key] += stats[key]
+        scored_pool = [a for a in articles if not a.get("evidence_only")]
+        newest = max(scored_pool, key=lambda a: published_utc(a.get("published_at")), default=None)
+
         stock_out = {
             **stock_data,
             "articles": articles,
             "article_count": len(articles),
+            "news_as_of": start_time.isoformat(),
+            "newest_article_at": newest["published_at"] if newest else None,
+            "articles_dropped_stale": stats["stale"],
+            "articles_dropped_undated": stats["undated"],
         }
         if event:
             stock_out["earnings_event"] = {**event, "event_key": f"{symbol}:{event['event_date']}"}
@@ -517,7 +538,7 @@ def handler(event, context):
             store_raw_news(bucket_name, articles, symbol)
 
     # Build response
-    end_time = datetime.now(timezone.utc)
+    end_time = _now_utc()
     duration = (end_time - start_time).total_seconds()
 
     result = {
@@ -525,7 +546,11 @@ def handler(event, context):
         "metadata": {
             "stocks_requested": len(symbols),
             "articles_fetched": total_articles,
-            "lookback_hours": 168,  # FMP returns recent articles by default
+            "news_as_of": start_time.isoformat(),
+            "max_age_days": NEWS_MAX_AGE_DAYS,
+            "evidence_max_age_days": EVENT_EVIDENCE_MAX_AGE_DAYS,
+            "articles_dropped_stale": dropped["stale"],
+            "articles_dropped_undated": dropped["undated"],
             "duration_seconds": duration,
             "timestamp": end_time.isoformat(),
         },

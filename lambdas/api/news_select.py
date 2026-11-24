@@ -11,13 +11,15 @@ Pure selection helpers for the news fetcher (Step 5), pure stdlib.
 - needs_older_page: whether a TickerTick page is full (page size) and its oldest
   story falls within the newest 2 days, so an older page is fetched.
 - plan_tickertick_calls: decide which stocks get a (paced, capped) TickerTick call.
+- split_by_freshness: the published_at filter applied before sentiment (14-day scoring window; older
+  earnings-titled articles of a detected event are kept as evidence_only up to 30 days).
 - cap_articles: keep the newest articles, earnings/analyst items first.
 """
 
 import re
 from datetime import date, timedelta
 
-from news_text import published_utc
+from news_text import EVENT_EVIDENCE_MAX_AGE_DAYS, NEWS_MAX_AGE_DAYS, article_age_days, is_fresh, published_utc
 
 EVENT_WINDOW_DAYS = 7          # a new event this recent triggers a TickerTick call
 GUIDANCE_WINDOW_DAYS = 30      # matches the 30-day decay of the guidance penalty
@@ -125,6 +127,38 @@ def detect_earnings_event(articles: list, today: str, window_days: int = EVENT_W
         except ValueError:
             pass
     return {"event_date": event_date.isoformat(), "evidence_titles": [t for _, t in hits[:3]]}
+
+
+def is_earnings_title(title: str) -> bool:
+    """True for a title that reports earnings (not a scheduling or preview notice)."""
+    return bool(_EARNINGS_TITLE.search(title or "") and not _SCHEDULING_TITLE.search(title or ""))
+
+
+def split_by_freshness(articles: list, now, has_event: bool) -> tuple:
+    """
+    Apply the news age rule to FMP and TickerTick articles alike.
+    Returns (fresh, evidence_only, stats):
+    - fresh: dated and at most NEWS_MAX_AGE_DAYS old (these are scored);
+    - evidence_only: older than that but within EVENT_EVIDENCE_MAX_AGE_DAYS, earnings-titled, and
+      the stock has an earnings event (kept for the guidance extraction, copies are marked
+      `evidence_only` and are never scored or stored for display);
+    - everything else is dropped: undated, too old, or too far in the future.
+    stats = {"stale", "undated", "evidence_only"} counts.
+    """
+    fresh, evidence = [], []
+    stats = {"stale": 0, "undated": 0, "evidence_only": 0}
+    for art in articles:
+        if article_age_days(art.get("published_at"), now) is None:
+            stats["undated"] += 1
+        elif is_fresh(art.get("published_at"), now, NEWS_MAX_AGE_DAYS):
+            fresh.append(art)
+        elif (has_event and is_earnings_title(art.get("title"))
+              and is_fresh(art.get("published_at"), now, EVENT_EVIDENCE_MAX_AGE_DAYS)):
+            evidence.append({**art, "evidence_only": True})
+            stats["evidence_only"] += 1
+        else:
+            stats["stale"] += 1
+    return fresh, evidence, stats
 
 
 def is_title_evidence(article: dict) -> bool:

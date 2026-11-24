@@ -7,6 +7,7 @@ erased by the next day's run unless Step 7 carries it forward.
 """
 import json
 import os
+from datetime import datetime, timezone
 from decimal import Decimal
 
 import boto3
@@ -37,6 +38,8 @@ def _dec(obj):
 def env(dynamodb_table, monkeypatch):
     monkeypatch.setattr(sc, "dynamodb", boto3.resource("dynamodb", region_name="us-east-2"))
     monkeypatch.setenv("DATA_TABLE_NAME", "stock-screener-data")
+    monkeypatch.setattr(sc, "_now_utc", lambda: datetime(2026, 11, 6, 22, 0, tzinfo=timezone.utc))
+    monkeypatch.setattr(api, "_now_utc", lambda: datetime(2026, 11, 6, 22, 0, tzinfo=timezone.utc))
     monkeypatch.setattr(api, "dynamodb", boto3.resource("dynamodb", region_name="us-east-2"))
     monkeypatch.setattr(api, "TABLE_NAME", "stock-screener-data")
     return dynamodb_table
@@ -144,7 +147,8 @@ def test_api_returns_guidance_and_news_fields_as_floats(env):
         "last_updated": "2026-11-06T22:00:00+00:00", "investability_score": 47.2, "guidance_signal": SIGNAL}))
     env.put_item(Item=_dec({
         "PK": "STOCK#HLIO", "SK": "ARTICLES", "symbol": "HLIO",
-        "articles": [{"title": "t", "scored": False, "relevant": False, "confidence": 0.3, "snippet": "s"}]}))
+        "articles": [{"title": "t", "scored": False, "relevant": False, "confidence": 0.3, "snippet": "s",
+                      "published_at": "2026-11-05 10:00:00"}]}))
     listed = next(s for s in json.loads(api.get_stocks()["body"])["stocks"] if s["symbol"] == "HLIO")
     detail = json.loads(api.get_stock_detail("hlio")["body"])["stock"]
     for stock in (listed, detail):

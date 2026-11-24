@@ -193,7 +193,7 @@ const METRIC_DEFINITIONS: MetricDefinition[] = [
     name: 'News Sentiment Score',
     shortName: 'Sentiment',
     definition: 'AI-analyzed sentiment from recent news articles. Range: -1.0 (extremely negative) to +1.0 (extremely positive). Captures market perception and potential catalysts not yet in the numbers.',
-    formula: 'Weighted average of Claude AI sentiment scores: weight = confidence × recency (half-life 4 days) × source (company press releases 0.5). Same-event articles count once.',
+    formula: 'Weighted average of Claude AI sentiment scores over articles at most 14 days old (none = neutral 0, confidence 0): weight = confidence × recency (half-life 4 days) × source (company press releases 0.5). Same-event articles count once.',
     threshold: '> -0.3 (our filter)',
     increasing: 'News coverage becoming more positive. Could signal improving perception, upcoming catalysts, or resolution of previous concerns.',
     decreasing: 'News coverage becoming more negative. May precede price declines. Watch for risk flags (lawsuits, SEC investigations, management changes).',
@@ -392,13 +392,13 @@ export default function MetricsGuide({ stock }: Props) {
             <span className="def-name">Sentiment Score (-100 to +100)</span>
           </div>
           <p className="def-text">
-            AI-analyzed news sentiment from recent articles. Claude AI reads each article about the stock, rates it from -1.0 (extremely negative) to +1.0 (extremely positive), and assigns a confidence level (0–1). The final score is displayed scaled to -100 to +100 in the UI. The card shows "scored n of m articles": m articles were analyzed, n of them counted (irrelevant articles and repeats of the same event are shown greyed as "not scored").
+            AI-analyzed news sentiment from recent articles. Claude AI reads each article about the stock, rates it from -1.0 (extremely negative) to +1.0 (extremely positive), and assigns a confidence level (0–1). The final score is displayed scaled to -100 to +100 in the UI. With no article from the last 14 days the score is neutral (0) with no confidence. Each article shows its age; the card shows the newest scored article's age and the as-of date. The card shows "scored n of m articles": m articles were analyzed, n of them counted (irrelevant articles and repeats of the same event are shown greyed as "not scored").
           </p>
           <div className="def-formula">
-            <span className="formula-label">Method:</span> For each counted article: weight = confidence × recency × source. Recency halves every 4 days (floor 0.05, undated articles count as 7 days old). Company-issued wires (Business Wire, GlobeNewswire, PR Newswire, Accesswire) weigh 0.5 unless they carry a risk flag. Raw score = sum(sentiment × weight) / sum(weight). Displayed as raw score × 100.
+            <span className="formula-label">Method:</span> For each counted article: weight = confidence × recency × source. Only articles with a publish date and at most 14 days old are counted (older and undated ones are dropped before scoring). Recency halves every 4 days (floor 0.05). Company-issued wires (Business Wire, GlobeNewswire, PR Newswire, Accesswire) weigh 0.5 unless they carry a risk flag. Raw score = sum(sentiment × weight) / sum(weight). Displayed as raw score × 100.
           </div>
           <div className="score-breakdown-details">
-            <p><strong>Step 1:</strong> Fetch up to 12 recent articles per stock (FMP, plus TickerTick after earnings, a price-vs-news divergence, or thin FMP coverage), keeping only stories about the company.</p>
+            <p><strong>Step 1:</strong> Fetch up to 12 articles per stock, none older than 14 days (earnings coverage up to 30 days old is read for guidance only, never scored) (FMP, plus TickerTick after earnings, a price-vs-news divergence, or thin FMP coverage), keeping only stories about the company.</p>
             <p><strong>Step 2:</strong> Claude AI reads each article and rates: Is it relevant to this stock? What's the sentiment (-1 to +1)? How confident is it (0 to 1)?</p>
             <p><strong>Step 3:</strong> Irrelevant articles are discarded and the same event reported twice counts once. Remaining articles are averaged by weight: confidence × recency × source (a fresh, confident article counts far more than a week-old recap or a company press release).</p>
             <p><strong>Step 4:</strong> Risk flags extracted (fraud allegations, SEC investigations, lawsuits, etc.) — these become hard penalties on the Investability Score.</p>

@@ -37,10 +37,15 @@ from boto3.dynamodb.conditions import Key, Attr
 # on the US market day, consistent with the pipeline.
 from et_date import eastern_today
 from news_select import filter_company_articles
+from news_text import NEWS_MAX_AGE_DAYS, is_fresh
 
 # DynamoDB
 dynamodb = boto3.resource("dynamodb")
 TABLE_NAME = os.environ.get("DATA_TABLE_NAME", "stock-screener-data")
+
+
+def _now_utc() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 def get_table():
@@ -240,8 +245,12 @@ def get_stock_news(ticker: str):
     GET /stocks/{ticker}/news — Analyzed news articles for a stock.
 
     Primary: serves pipeline-analyzed articles from DynamoDB (with risk flags per article).
-    Fallback: fetches live from TickerTick if no analyzed articles exist.
+    Fallback: fetches live from TickerTick if the stock has no ARTICLES item.
+    Both paths drop undated articles and articles older than NEWS_MAX_AGE_DAYS: a stored item
+    ages after a missed run, so the window is applied again at read time. `as_of` is when the
+    stored list was written (or the request time for live news).
     """
+    now = _now_utc()
     table = get_table()
 
     # Try DynamoDB first (has risk flags and sentiment per article)
@@ -249,13 +258,16 @@ def get_stock_news(ticker: str):
         Key={"PK": f"STOCK#{ticker.upper()}", "SK": "ARTICLES"}
     )
     item = result.get("Item")
-    if item and item.get("articles"):
-        articles = decimal_to_float(item.get("articles", []))
+    if item is not None:
+        articles = [a for a in decimal_to_float(item.get("articles", []))
+                    if is_fresh(a.get("published_at"), now, NEWS_MAX_AGE_DAYS)]
         return response(200, {
             "ticker": ticker.upper(),
             "articles": articles,
             "count": len(articles),
             "source": "pipeline_analyzed",
+            "as_of": item.get("last_updated"),
+            "max_age_days": NEWS_MAX_AGE_DAYS,
         })
 
     # Fallback: live from TickerTick (no risk flags)
@@ -279,13 +291,15 @@ def get_stock_news(ticker: str):
                 "source": s.get("site", ""),
                 "published_at": s.get("time", 0),
                 "risk_flags": [],
-            } for s in stories]
+            } for s in stories if is_fresh(s.get("time", 0), now, NEWS_MAX_AGE_DAYS)]
 
             return response(200, {
                 "ticker": ticker.upper(),
                 "articles": articles,
                 "count": len(articles),
                 "source": "tickertick_live",
+                "as_of": now.isoformat(),
+                "max_age_days": NEWS_MAX_AGE_DAYS,
             })
     except Exception:
         pass
@@ -295,6 +309,8 @@ def get_stock_news(ticker: str):
         "articles": [],
         "count": 0,
         "source": "none",
+        "as_of": now.isoformat(),
+        "max_age_days": NEWS_MAX_AGE_DAYS,
     })
 
 

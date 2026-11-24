@@ -74,9 +74,12 @@ def test_recency_half_life_weights():
 
 
 @pytest.mark.unit
-def test_undated_and_future_articles():
-    assert sa._article_weight(art("x", 0, conf=1.0, published=None), NOW) == pytest.approx(0.5 ** (7 / 4))
-    assert sa._article_weight(art("x", 0, conf=1.0, published="garbage"), NOW) == pytest.approx(0.5 ** (7 / 4))
+def test_undated_articles_are_excluded_and_future_skew_has_full_weight():
+    # Contract change (round 3 C): an undated article used to weigh as if 7 days old; it is now not scored at all.
+    for published in (None, "garbage"):
+        arts = [art("x", 0, conf=1.0, published=published)]
+        agg = sa.calculate_aggregate_sentiment(arts, now=NOW)
+        assert agg["scored_count"] == 0 and agg["excluded_undated"] == 1
     assert sa._article_weight(art("x", 0, conf=1.0, days_ago=-1), NOW) == pytest.approx(1.0)  # future skew
 
 
