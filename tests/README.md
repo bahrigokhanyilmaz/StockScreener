@@ -49,7 +49,8 @@ Frontend only: `cd frontend && npm test` (Vitest, `frontend/src/__tests__/`: `ut
 | `test_data_integrity.py` | Audit invariants incl. provisional-bar, `price_as_of` and stale-bar checks, `calc_version == 2`, forward P/E and target upside against `valuation_price`, target count, thin fields empty |
 | `test_api_analyst_passthrough.py` | Step 7 → DynamoDB → `/stocks` and `/stocks/{ticker}` return the analyst, EPS-revision and price-basis fields unchanged |
 | `test_analyst.py`, `test_valuation.py`, `test_contract_fmp.py` | Grades/targets parsing, thin rule, NTM EPS, CAGR, price basis; recorded FMP responses in `tests/fixtures/contracts/` replayed through the real functions |
-| `test_enrichment_runtime.py` | Step 3 rate limiter, workers, budgets, deferral, tracked refresh (virtual clock) |
+| `test_enrichment_runtime.py` | Step 3 rate limiter, workers, budgets counted from handler start, Lambda-deadline guard, deferral, tracked refresh (virtual clock) |
+| `test_edgar_ttm.py` | TTM ends at the latest reported quarter (Q4 derived from the annual, no stale Q1 fallback, period-chain check), companyfacts TTM (longest YTD, no stale annual), ICR recovery, latest-quarter balance sheet. Time frozen at 2026-11-22 |
 | `test_step7_valuation.py`, `test_score_adjustments.py`, `test_analyst_alerts.py` | Step 7 recompute and hard-filter re-check, analyst and EPS-revision adjustments, carry-forward, analyst alerts |
 | `test/stock-screener.test.ts` (Jest) | CDK: one `AWS::Scheduler::Schedule` (5 PM America/New_York), no old Events rule, Step 3 duration alarm at 800 s |
 

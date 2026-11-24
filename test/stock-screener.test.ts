@@ -133,3 +133,10 @@ test('Step 3 duration alarm fires at 800 s and notifies the alerts topic', () =>
     AlarmActions: [{ Ref: topicId }],
   });
 });
+
+test('Step 1 Lambda has a 15 minute timeout (frames + companyfacts recoveries 507 s measured on 2026-11-22; the 10 minute limit left 93 s)', () => {
+  template.hasResourceProperties('AWS::Lambda::Function', {
+    FunctionName: 'stock-screener-fundamentals-fetcher',
+    Timeout: 900,
+  });
+});

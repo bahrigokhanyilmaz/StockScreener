@@ -323,28 +323,20 @@ def _frame(name):
 
 @pytest.mark.regression
 def test_stale_annual_row_is_rejected_by_its_end_date(monkeypatch, requests_mock):
+    """INTU's recorded CY2025 annual row is the fiscal year ended 2025-07-31; its latest quarter
+    ends 2026-10-31. The TTM derivation must not combine them (round 3 replaced max_gap_days by the
+    end-date chain in ttm_ending_at_latest)."""
     prov = _edgar_provider(monkeypatch)
     base = prov.EDGAR_BASE_URL
     requests_mock.get(f"{base}/us-gaap/NetIncomeLoss/USD/CY2026Q3.json", json=_frame("CY2026Q3"))
     requests_mock.get(f"{base}/us-gaap/NetIncomeLoss/USD/CY2025.json", json=_frame("CY2025"))
-    quarter = prov._fetch_frame("NetIncomeLoss", "USD", False, quarter="CY2026Q3")
-    assert INTU in quarter
-    annual = prov._fetch_frame("NetIncomeLoss", "USD", False, quarter="CY2025", max_gap_days=prov.ANNUAL_MAX_GAP_DAYS)
-    assert INTU not in annual                                  # FY ended 2025-07-31, latest quarter ends 2026-10-31
-    assert annual[ISRG] == 2856000000                           # calendar year: kept
-    assert annual[HELIOS] == 48400000                           # 52/53-week year ending 2026-01-03: kept
-    unchecked = prov._fetch_frame("NetIncomeLoss", "USD", False, quarter="CY2025")
-    assert INTU in unchecked                                    # old behaviour accepted it
-
-
-@pytest.mark.regression
-def test_prior_annual_must_end_about_a_year_before(monkeypatch, requests_mock):
-    prov = _edgar_provider(monkeypatch)
-    base = prov.EDGAR_BASE_URL
-    requests_mock.get(f"{base}/us-gaap/NetIncomeLoss/USD/CY2026Q3.json", json=_frame("CY2026Q3"))
-    prior = {"data": [{"cik": INTU, "start": "2023-08-01", "end": "2024-07-31", "val": 2963000000},
-                      {"cik": ISRG, "start": "2024-01-01", "end": "2024-12-31", "val": 1}]}
-    requests_mock.get(f"{base}/us-gaap/NetIncomeLoss/USD/CY2024.json", json=prior)
-    prov._fetch_frame("NetIncomeLoss", "USD", False, quarter="CY2026Q3")
-    out = prov._fetch_frame("NetIncomeLoss", "USD", False, quarter="CY2024", max_gap_days=prov.PRIOR_ANNUAL_MAX_GAP_DAYS)
-    assert INTU not in out and ISRG in out
+    quarter = prov._frame_rows("NetIncomeLoss", "USD", "CY2026Q3")
+    annual = prov._frame_rows("NetIncomeLoss", "USD", "CY2025")
+    assert quarter[INTU][1] == "2026-10-31" and annual[INTU][1] == "2025-07-31"
+    from providers.edgar_provider import ttm_ending_at_latest
+    periods = [(2025, 4), (2026, 1), (2026, 2), (2026, 3)]
+    rows = {(2025, 1): (1, "2024-10-31"), (2025, 2): (1, "2025-01-31"), (2025, 3): (1, "2025-04-30"),
+            (2026, 1): (1, "2026-04-30"), (2026, 2): (1, "2026-07-31"), (2026, 3): quarter[INTU]}
+    value, source = ttm_ending_at_latest(periods, rows, annual[INTU], prov._latest_ends[INTU])
+    assert value is None and source == "misaligned"
+    assert annual[ISRG][1] == "2025-12-31"                      # calendar year: aligned

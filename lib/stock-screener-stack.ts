@@ -110,7 +110,7 @@ export class StockScreenerStack extends cdk.Stack {
       handler: 'handler',
       runtime: lambda.Runtime.PYTHON_3_12,
       architecture: lambda.Architecture.ARM_64,
-      timeout: cdk.Duration.minutes(10),
+      timeout: cdk.Duration.minutes(15),   // 507 s measured 2026-11-22: frames + ~4,100 companyfacts recoveries at 9 req/s
       memorySize: 512,
       environment: {
         PROVIDER: 'edgar',
@@ -135,7 +135,7 @@ export class StockScreenerStack extends cdk.Stack {
       description: 'Steps 2 & 4: Value filter (pre-screen computes industry medians)',
     });
 
-    // Step 3: Price Enrichment (Polygon bulk prices + Finnhub analyst metrics)
+    // Step 3: Price Enrichment (Polygon bulk prices + FMP analyst data)
     const priceEnrichment = new PythonFunction(this, 'PriceEnrichment', {
       functionName: 'stock-screener-price-enrichment',
       entry: path.join(__dirname, '../lambdas/enrichment'),

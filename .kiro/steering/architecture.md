@@ -43,16 +43,16 @@ Always keep README and steering docs updated without being asked.
 EventBridge Scheduler (Mon-Fri 5PM America/New_York, DST-aware)
     → Step Functions (stock-screener-pipeline)
         → Step 0: Market Gate (is US market open today? skip weekends/holidays → Choice, instant)
-        → Step 1: EDGAR Bulk Fundamentals (~10 calls → 5,097 companies, ~3 min)
-        → Step 2: Pre-Screen (non-price EDGAR filters → ~500 pass, instant)
-        → Step 3: Enrichment (Polygon 1 call + FMP 6 calls/candidate → ~2 min)
+        → Step 1: EDGAR Bulk Fundamentals (4,246 stocks with data on 2026-11-20, 237 s)
+        → Step 2: Pre-Screen (non-price EDGAR filters → 751 pass on 2026-11-20, instant)
+        → Step 3: Enrichment (Polygon 1 call + up to 6 FMP calls/candidate → 725-871 s measured sequentially, ~680 s bound with the limiter)
         → Step 4: Full Screen + Scoring (fundamental_score + soft filters, instant)
         → Step 5: News Fetch (FMP + TickerTick merged → ~4 min)
         → Step 6: Sentiment Analysis (Bedrock Claude Haiku 4.5 → ~5 min)
         → Step 7: Score Calculator (investability + FMP price history + DynamoDB → ~1 min)
         → Step 8: Alert Checker (thresholds + tracking lifecycle → SNS, instant)
 
-Total: ~12-15 minutes per run.
+Total: about 29 minutes per run (2026-11-20 output file times: Step 1 22:04:33 UTC to Step 8 22:33:02 UTC; Step 3 alone took 871 s).
 ```
 
 ### Pipeline Step Details & Reasoning
@@ -67,14 +67,19 @@ Total: ~12-15 minutes per run.
 - No time-of-day awareness: the 5 PM ET schedule is what guarantees the close has passed. Step 7 additionally refuses to store non-final bars (see "Price canonicalisation and bar finality").
 - **Reasoning:** The schedule fires Mon-Fri but has no holiday awareness. On holidays (e.g. Labor Day) prices don't advance, so a run adds no new market data yet still incurs Bedrock/API cost. This gate stops the no-op spend. Consistent with "be frugal" + "data-driven, no hardcoded lists".
 
-**Step 1 — EDGAR Bulk Fetch** (~3 minutes)
+**Step 1 — EDGAR Bulk Fetch** (237 s on 2026-11-20 with the old fallback; 507 s measured on 2026-11-22 with the rule below; Lambda timeout 15 minutes)
 - Source: SEC EDGAR Frames API (free, unlimited, US government)
-- Fetches fundamentals for ~5,097 US companies in ~10 bulk API calls
-- Computes TTM (sum of 4 quarters or annual derivation fallback)
-- Computes Prior TTM (shifted 1 year back) for YoY growth
+- Fetches fundamentals for 4,257 US companies (4,246 with data on 2026-11-20) from the bulk Frames API
+- Computes TTM per metric (revenue, net income, operating income, interest expense, capex, operating cash flow) so that it **ends at the company's latest reported quarter** (`ttm_ending_at_latest`):
+  - All 4 quarter frames present: their sum.
+  - Only the Q4 frame missing (10-K filers do not tag a standalone Q4): Q4 = annual - Q1 - Q2 - Q3 of that year, then the sum.
+  - Any other gap: no frame value. The four quarter ends must follow each other (60-125 days apart) and the newest must be within 20 days of the company's end date in the latest-quarter frame. A company whose annual row is a different fiscal year (INTU, annual ended 2025-07-31) fails this check.
+  - The companyfacts backfill (`ttm_from_companyfacts`) then recovers operating cash flow/capex (FCF), operating margin, EPS, revenue per share, and interest coverage (only where D/E > 1.0) from the company's own 10-K/10-Q filings: last 10-K + longest year-to-date ending at the latest quarter - the same year-to-date one year earlier; a 10-K ending at the latest quarter is used as is. No matching filing = field stays None (Missing Data = FAIL).
+  - Removed (round 3): the old fallback annual + latest-year Q1 - prior-year Q1, which ends at Q1 and was stored as the current TTM when the latest quarter was Q2 or Q3.
+- Computes Prior TTM (the same rule, shifted 1 year back) for YoY growth
 - Uses broad XBRL tags for maximum coverage (Liabilities, Revenue, NetIncome, OperatingIncome, etc.)
 - All dates computed dynamically from today — no hardcoded quarters
-- Output: ~5,097 stocks with EPS, D/E, QR, Operating Margin, Revenue Growth, FCF per share
+- Output: 4,246 stocks (2026-11-20) with EPS, D/E, QR, Operating Margin, Revenue Growth, FCF per share
 - **Reasoning:** EDGAR is free, covers the entire US market, and gives us the raw fundamentals needed for initial filtering. No API key required, no rate limits.
 
 **Step 2 — Pre-Screen** (instant)
@@ -84,15 +89,15 @@ Total: ~12-15 minutes per run.
   - Operating Margin > 0% (override: Revenue Growth > 20% — investing for growth)
   - Revenue Growth YoY > 0% (top-line expanding)
 - Missing data = skip (pre-screen is lenient because EDGAR coverage varies)
-- ~5,097 → ~500 pass (lenient because many stocks have None fields that get skipped)
+- 4,246 → 751 pass on 2026-11-20 (lenient because many stocks have None fields that get skipped)
 - Also computes industry medians (D/E, QR, Op Margin, Rev Growth) from full universe and persists to DynamoDB
 - **Reasoning:** Cheap first, expensive second. Eliminates obviously disqualified stocks before we spend any API calls. Price-dependent checks (P/E, PEG, P/FCF) cannot run here because EDGAR doesn't provide stock prices.
 
-**Step 3 — Enrichment** (~2-3 minutes)
+**Step 3 — Enrichment** (measured 725-871 s for 11-05 to 11-20 when run sequentially; ~680 s bound with the 4 req/s limiter, NOT CHECKED on a real run yet)
 - **Stage A — Bulk prices:** Polygon.io Grouped Daily (1 free API call → 12,000+ US stock prices)
 - **Stage B — Industry P/E medians:** Loads full ~5,000 stock universe from Step 1 S3 output. Computes P/E for each using Polygon price ÷ EDGAR EPS. Groups by 4-digit SEC SIC. Calculates the median (50th percentile, the screening threshold) and the 25th percentile (display only) per industry (min 5 valid-P/E peers). **3-digit fallback:** if a 4-digit SIC has <5 valid-P/E peers, uses its 3-digit SIC group median instead (stops at 3 digits — never 2-digit). Persists pe_median/pe_lower_quartile/pe_source (4-digit|3-digit) to DynamoDB. `compute_industry_pe_thresholds` is unit-tested.
-- **Stage C — Price-dependent filter on the ~500 passers:** Computes their P/E, PEG, P/FCF locally (Polygon price + EDGAR EPS/FCF). Applies: P/E < industry median, PEG < 1.0, P/FCF < 20. ~500 → ~30 pass.
-- **Stage D — FMP enrichment (only ~30 survivors):** For each:
+- **Stage C — Price-dependent filter on the ~500 passers (751 on 2026-11-20):** Computes their P/E, PEG, P/FCF locally (Polygon price + EDGAR EPS/FCF). Applies: P/E < industry median, PEG < 1.0, P/FCF < 20. Measured 2026-11-20: 751 Step 2 passers → 411 pass this local filter.
+- **Stage D — FMP enrichment (the 411 survivors measured 2026-11-20, plus tracked stocks):** For each:
   - `/stable/profile` → if stock doesn't exist in FMP: exclude (OTC ghost). If market cap < $150M: exclude (no analyst coverage).
   - `/stable/ratios-ttm` → D/E, ICR, QR, Operating Margin, per-share FCF and revenue (`fcf_per_share_fmp`, `revenue_per_share_fmp`), FMP P/E (display only, `pe_ratio_fmp`)
   - `/stable/financial-growth` → fiscal-year EPS/revenue growth (`eps_growth_fy`, `revenue_growth_fy`, `growth_fy_period`). The filter values stay the EDGAR TTM growth; the FMP value is a fallback only when the EDGAR value is missing and the fiscal year ended within 400 days (`eps_growth_basis` / `revenue_growth_basis` = `ttm_edgar` or `fy:<date>`)
@@ -104,15 +109,15 @@ Total: ~12-15 minutes per run.
   - Runtime (gap 13): profile is called first (a stock FMP does not know, or under $150M market cap, costs 1 call, else 6). 6 worker threads share one 4 requests/second limiter (`RateLimiter`); measured sequential latency 0.42 s/call, so 350 candidates + 100 tracked stocks are about 2,700 calls, ~680 s. Budgets: candidates stop starting at 800 s, tracked refresh at 700 s; stocks not started are listed in metadata `fmp_deferred` and left out of Step 4 input. Alarm `stock-screener-step3-duration` at 800 s (Lambda timeout 900 s)
   - Tracked refresh (N1): ACTIVE/GRACE stocks that are not candidates are FMP-refreshed after the candidates and their enrichment fields (`ENRICHED_LATEST_FIELDS`) are written to LATEST. A failed FMP call never erases a stored value; a genuinely absent value (thin coverage, no targets) clears a stale one. Tested in `tests/test_enrichment_runtime.py` (virtual clock, no real waiting)
   - Price basis: `screen_price` = FMP profile price (same moment as market cap) when positive, else the Polygon close; `screen_price_source` records which. `pe_ratio` = `screen_price` / EDGAR TTM EPS (`eps_ttm`), the same EPS basis as the industry median. P/FCF and P/S use the FMP per-share inputs on `screen_price`; a stock with no positive FMP FCF/share has no P/FCF and fails. Measured on the 2026-11-20 Step 3 output (old logic, 347 candidates): 316 had an FMP P/FCF ratio that differed from the local EDGAR one, 31 had P/FCF equal to the local value (FMP ratio absent, or equal by coincidence; upper bound), 7 of those 31 passed the screen (IDR, SIGA, VISN, VFF, NC, XPEL, NUS). FMP `freeCashFlowPerShareTTM` itself was not in that output, so the exact count is NOT CHECKED. The Stage C pre-filter still uses the Polygon close because it only decides which stocks get FMP calls
-  - Output: ~25-30 stocks with complete enriched data
-- **Reasoning:** The price-dependent filter runs BEFORE FMP calls to minimize expensive API usage. 500 stocks × 6 FMP calls = 3,000 calls (too many). 30 stocks × 6 = 180 calls (fine). The local P/E/PEG/P/FCF computation using free Polygon+EDGAR data eliminates 94% of stocks at zero API cost.
+  - Output: 347 enriched stocks on 2026-11-20 (411 candidates; the rest were excluded by the profile checks), 2,082 FMP calls
+- **Reasoning:** The price-dependent filter runs BEFORE FMP calls to minimize expensive API usage. 751 stocks × 6 FMP calls = about 4,500 calls (too many). 411 survivors cost 2,082 calls measured. The local P/E/PEG/P/FCF computation using free Polygon+EDGAR data eliminates about 45% of the Step 2 passers (751 → 411) at zero API cost.
 
 **Step 4 — Full Screen + Scoring** (instant)
-- Receives ~30 fully enriched stocks from Step 3
+- Receives the enriched stocks from Step 3 (347 on 2026-11-20)
 - Re-evaluates ALL hard filters using FMP-enriched data (catches values FMP updated that differ from EDGAR)
 - Computes `fundamental_score` (0-100): for each filter, scores 0-1 based on how far beyond threshold. Average × 100.
 - Missing data = FAIL (full screen is strict — stock must prove it qualifies with complete data)
-- ~30 → ~20-30 pass with scores
+- 347 → 51 pass with scores on 2026-11-20 (239 near misses)
 - **Reasoning:** Step 4 exists to compute `fundamental_score` which is 60% of the investability formula. It also catches edge cases where FMP data differs from EDGAR (e.g., FMP reports different revenue growth than EDGAR computed from filings).
 
 **Step 5 — News Fetch** (~7-9 minutes worst case; was ~2 min)
@@ -496,7 +501,7 @@ Architecture:
 | Grace period 30 days (was 90) | Full cleanup on expiry (LATEST + TRACKING + ARTICLES + PRICE_HISTORY deleted) |
 | Articles stored in DynamoDB | Per-article risk flags visible in UI. Replaced live TickerTick (which has no flags) |
 | Score calculator timeout 600s | 19 stocks × 12s/stock for prices + descriptions = needs 5+ minutes |
-| Step 1 timeout 10 minutes | Multi-tag revenue/interest TTM needs ~60 EDGAR API calls |
+| Step 1 timeout 15 minutes | Was 10. The latest-quarter TTM rule makes ~4,100 stocks need a companyfacts recovery (9 requests/second, about 460 s) after the frame fetch; measured 507 s on 2026-11-22. See the stale-TTM entry below |
 | P/E slider removed from UI | Now industry-relative; no fixed threshold to adjust |
 | Daily change in table (not 30d) | 30d already in detail panel sparkline; daily is more actionable |
 | yfinance blocked from Lambda | Yahoo blocks AWS data center IPs. Can't use from Lambda |
@@ -517,7 +522,9 @@ Architecture:
 | revenue_risk prompt tightened | Only flags concrete forward threats (guidance cuts, contract loss). Past declines or normalizations excluded |
 | EDGAR multi-tag merge (capex, OCF, opIncome, equity, revenue) | Single-tag coverage was 50-76%. Multi-tag adds fallbacks for companies using alternative XBRL taxonomy |
 | Monthly tag discovery Lambda | Queries EDGAR companyfacts for companies with missing data, discovers alternative tags. EventBridge 1st of month |
-| Companyfacts backfill for non-calendar FY | ~1,800 stocks with missing FCF get backfilled from individual companyfacts. Annual+YTD derivation handles fiscal years ending any month |
+| Balance sheet from the latest quarter only | The prior-quarter instant fallback filled 3 to 30 companies per field (equity 9, liabilities 5, current assets 3, current liabilities 8, shares 30; measured 2026-11-22) with a balance sheet one quarter older than the TTM. Removed; the field is None (Missing Data = FAIL) |
+| Companyfacts backfill for non-calendar FY | Missing FCF, operating margin, EPS, revenue per share (and ICR when D/E > 1.0) are recovered from individual companyfacts: 4,125 stocks on 2026-11-22 (see the stale-TTM entry) |
+| TTM must end at the latest reported quarter (stale-TTM fix, round 3) | The old fallback `annual + latest-year Q1 - prior-year Q1` ended at Q1 and was stored as current TTM when the latest frame quarter was Q3 (CY2026Q3 on 2026-11-22). Measured over the 4,333-company universe: it applied to 3,746 net-income, 2,976 revenue, 2,391 interest-expense, 2,385 capex, 3,701 operating-income and 3,890 operating-cash-flow TTMs. Now: 3,507 net-income TTMs are derived exactly (Q4 = annual - Q1 - Q2 - Q3), 239 end with no frame value and go to companyfacts or None. Operating cash flow and capex are tagged only as year-to-date, so 3,851 and 2,337 companies depend on the companyfacts recovery (3,619 recovered FCF; 501 of the 4,125 stocks that needed a recovery still have no FCF). Gap 21 (stale annual row) effect: 164 net-income, 133 revenue, 164 operating-income companies had an annual row ending more than 410 days before their latest quarter, so the old annual fallback could not be applied to them; INTU's TTM EPS went 15.33 → 17.94 (derivation path NOT CHECKED) and its revenue and EPS growth are None (prior-year TTM not derivable). Coverage on common stocks vs the 2026-11-20 output: EPS 3,770 → 3,668, FCF/share 3,764 → 3,587, operating margin 2,959 → 2,788, interest coverage 1,847 → 751, revenue growth 2,580 → 2,386, EPS growth 1,677 → 1,597. Companyfacts TTM also had a bug (it picked the 3-month entry as the year-to-date, and returned an older annual when no year-to-date matched) |
 | Foreign filer reference file (monthly) | 20-F/6-K filers (ATAT, TKC, etc.) fetched from companyfacts, stored as S3 reference. Step 3 loads in milliseconds vs 800 API calls/run |
 | IFRS namespace support | Foreign filer generator checks ifrs-full when us-gaap has no data. Tag mappings: ProfitLoss, Revenue, CashFlowsFromUsedInOperatingActivities, etc. |
 | 6-month data recency filter | Stocks with latest filing >180 days old are excluded. Can't invest on stale data. Applied across all stocks (GAAP and IFRS) |
@@ -602,7 +609,7 @@ Architecture:
   probes) are NOT the suite and are excluded from pytest collection.
 - Mocking: `moto` for DynamoDB (single-table + tracking-status-index GSI),
   `requests-mock` for Polygon/FMP, `monkeypatch` to freeze time.
-- Coverage today: analyst/valuation/thin-rule contracts replayed from recorded FMP responses (`test_analyst.py`, `test_valuation.py`, `test_contract_fmp.py`, fixtures in `tests/fixtures/contracts/`), Step 3 runtime with a virtual clock (`test_enrichment_runtime.py`), Step 7 recompute and score adjustments (`test_step7_valuation.py`, `test_score_adjustments.py`), analyst alerts (`test_analyst_alerts.py`), news/guidance windows and paging (`test_news_contracts.py`, `test_backfill_guidance.py`), API pass-through of the new fields (`test_api_analyst_passthrough.py`), enrichment trading-day (holiday regression), TRACKING field
+- Coverage today: TTM period rule and companyfacts recovery (`test_edgar_ttm.py`), analyst/valuation/thin-rule contracts replayed from recorded FMP responses (`test_analyst.py`, `test_valuation.py`, `test_contract_fmp.py`, fixtures in `tests/fixtures/contracts/`), Step 3 runtime with a virtual clock (`test_enrichment_runtime.py`), Step 7 recompute and score adjustments (`test_step7_valuation.py`, `test_score_adjustments.py`), analyst alerts (`test_analyst_alerts.py`), news/guidance windows and paging (`test_news_contracts.py`, `test_backfill_guidance.py`), API pass-through of the new fields (`test_api_analyst_passthrough.py`), enrichment trading-day (holiday regression), TRACKING field
   preservation across Step 7/8 (mark + first_tracked regressions), market-gate
   decisions, screening filter logic, bar finality / price canonicalisation (`test_market_time.py`, `test_bar_backfill.py`), estimate snapshots (`test_estimates.py`), the repair script, divergence/aggregation/news selection, guidance extraction + penalty + persistence + API pass-through (`test_guidance*.py`), and a Jest test asserting the Scheduler schedule. Every new change adds/extends tests for its
   blast radius; every fixed bug gets a regression test that fails on old code.

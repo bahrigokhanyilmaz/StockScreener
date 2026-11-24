@@ -21,7 +21,7 @@ AWS serverless — runs daily Mon-Fri at 5 PM ET (DST-aware, after the 4 PM clos
 
 ```
 EventBridge Scheduler (Mon-Fri 5PM America/New_York) → Step Functions (8-step pipeline)
-  Step 1: EDGAR Bulk Fundamentals (~10 API calls → 5,097 companies)
+  Step 1: EDGAR Bulk Fundamentals (4,246 stocks with data on 2026-11-20; every TTM ends at the company's latest reported quarter)
   Step 2: Pre-Screen (D/E, QR, OpMargin, EPS Growth → a few hundred pass)
   Step 3: Polygon Bulk Prices (1 call) + price-dependent filter + FMP enrichment (6 calls/survivor, plus tracked stocks; 6 workers, 4 req/s, duration alarm at 800 s)
   Step 4: Full Screen (all hard filters, missing data = FAIL)
