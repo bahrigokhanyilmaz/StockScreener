@@ -54,6 +54,8 @@ from analyst import parse_grades, parse_price_targets
 from valuation import (eps_ntm as compute_eps_ntm, est_lt_growth_cagr, est_lt_revenue_growth,
                        forward_peg, recompute_valuation, split_rows, thin_fields)
 from market_time import new_york_date
+from freshness import (EDGAR_MAX_AGE_DAYS, FOREIGN_FILE_MAX_AGE_DAYS, PRICE_MAX_AGE_DAYS, age_days,
+                       parse_day)
 
 # AWS
 ssm_client = boto3.client("ssm")
@@ -150,6 +152,53 @@ def fetch_all_prices(polygon_key: str, date: str) -> dict[str, float]:
         return {}
     data = response.json()
     return {item["T"]: item["c"] for item in data.get("results", []) if "T" in item and "c" in item}
+
+
+def fresh_prices(prices: dict, trading_date: str, today: str) -> dict:
+    """
+    The Polygon prices, or {} when their trading day is more than PRICE_MAX_AGE_DAYS (4) old.
+    get_last_trading_day walks back up to 10 days and falls back to a best-effort date; a close
+    that old must not be screened as the current price (Missing Data = FAIL, nothing passes).
+    """
+    age = age_days(trading_date, today)
+    if age is None or not 0 <= age <= PRICE_MAX_AGE_DAYS:
+        print(f"  WARN Polygon prices are from {trading_date} ({age} days old, limit {PRICE_MAX_AGE_DAYS}): not used")
+        return {}
+    return prices
+
+
+def load_foreign_filers(reference: dict, prices: dict, covered_symbols: set, today: str) -> list:
+    """
+    Foreign filers (20-F/6-K) from the monthly reference file, with a Polygon price and a
+    `period_end`. The file is ignored when it was generated more than FOREIGN_FILE_MAX_AGE_DAYS
+    (35) ago or has no `generated_at`; a stock is dropped when its latest filing period ended more
+    than EDGAR_MAX_AGE_DAYS (180) ago or is unknown. Stocks already in Step 1 are skipped.
+    """
+    generated = age_days(reference.get("generated_at"), today)
+    if generated is None or not 0 <= generated <= FOREIGN_FILE_MAX_AGE_DAYS:
+        print(f"  Foreign filer file generated {reference.get('generated_at')} "
+              f"(limit {FOREIGN_FILE_MAX_AGE_DAYS} days): not used")
+        return []
+    out = []
+    for stock in reference.get("stocks", []):
+        sym = stock.get("symbol", "")
+        if sym not in prices or sym in covered_symbols:
+            continue
+        end = stock.get("last_filing_date")
+        age = age_days(end, today)
+        if age is None or not 0 <= age <= EDGAR_MAX_AGE_DAYS:
+            continue
+        stock["period_end"] = str(parse_day(end))
+        stock["price"] = prices[sym]
+        out.append(stock)
+    return out
+
+
+def stamp_industry_as_of(stocks: list, price_date: str) -> None:
+    """The industry P/E median is computed from the closes of `price_date`; date it so."""
+    for stock in stocks:
+        if stock.get("pe_industry_median") is not None:
+            stock["pe_industry_as_of"] = price_date
 
 
 # ==========================================
@@ -399,6 +448,9 @@ ENRICHED_LATEST_FIELDS = (
     "peg_ratio", "eps_growth_fy", "revenue_growth_fy", "growth_fy_period",
     "eps_growth_basis", "revenue_growth_basis", "pe_industry_median",
     "estimates", "shares_implied",
+    # as-of dates, written with the values they date: a failed fetch keeps the old date
+    "period_end", "fmp_ratios_as_of", "fmp_profile_as_of", "estimates_as_of", "grades_as_of",
+    "targets_as_of", "screen_price_as_of", "pe_industry_as_of",
 )
 
 
@@ -710,14 +762,23 @@ def _fetch_fmp_bundle(stock: dict, api_key: str, business_date: str, tracked: bo
     profile = profile or {}
     if profile_ok and not tracked and (profile.get("marketCap", 0) or 0) < MARKET_CAP_FLOOR:
         return {"status": "small_cap", "market_cap": profile.get("marketCap", 0) or 0}
-    ratios = fetch_fmp_ratios(symbol, api_key)
-    growth = fetch_fmp_growth(symbol, api_key)
-    estimates = fetch_fmp_estimates(symbol, api_key)
+    fetched = {"profile": profile_ok}
+
+    def call(name, fn, *args):
+        """Run one FMP fetch; it succeeded when it added no failure to this worker's count."""
+        before = _TL.failed
+        result = fn(*args)
+        fetched[name] = _TL.failed == before
+        return result
+
+    ratios = call("ratios", fetch_fmp_ratios, symbol, api_key)
+    growth = call("growth", fetch_fmp_growth, symbol, api_key)
+    estimates = call("estimates", fetch_fmp_estimates, symbol, api_key)
     company_name = profile.get("companyName") or stock.get("company_name") or ""
-    targets = fetch_fmp_targets(symbol, api_key, company_name, business_date)
-    grades = fetch_fmp_grades(symbol, api_key, business_date)
+    targets = call("targets", fetch_fmp_targets, symbol, api_key, company_name, business_date)
+    grades = call("grades", fetch_fmp_grades, symbol, api_key, business_date)
     return {"status": "ok", "ratios": ratios, "growth": growth, "estimates": estimates,
-            "targets": targets, "profile": profile, "grades": grades,
+            "targets": targets, "profile": profile, "grades": grades, "fetched": fetched,
             "profile_fetched": profile_ok, "complete": _TL.failed == 0}
 
 
@@ -763,7 +824,8 @@ def run_fmp_enrichment(candidates: list, tracked: list, api_key: str, business_d
                 if not res["profile_fetched"]:
                     print(f"    {symbol}: FMP profile call failed (transient), proceeding without")
                 enrich_with_fmp(stock, res["ratios"], res["growth"], res["estimates"],
-                                res["targets"], res["profile"], res["grades"], today=business_date)
+                                res["targets"], res["profile"], res["grades"], today=business_date,
+                                fetched=res["fetched"])
                 if not res["complete"]:
                     print(f"    {symbol}: WARN some FMP calls failed; stored values kept for the missing fields")
                 _persist_enrichment_snapshot_to_latest(
@@ -902,7 +964,7 @@ def _number(v):
 
 def enrich_with_fmp(stock: dict, ratios: dict, growth: dict,
                     estimates: list, targets: dict, profile: dict,
-                    grades: dict, today: str = None) -> dict:
+                    grades: dict, today: str = None, fetched: dict = None) -> dict:
     """
     Apply FMP data to a stock dict.
 
@@ -910,6 +972,9 @@ def enrich_with_fmp(stock: dict, ratios: dict, growth: dict,
     targets:   analyst.parse_price_targets() result.
     grades:    analyst.parse_grades() result.
     today:     ET business date (YYYY-MM-DD); defaults to the current New York date.
+    fetched:   {"profile","ratios","growth","estimates","targets","grades": bool}, which FMP calls
+               succeeded (default: all). Each `*_as_of` date below is stamped only for a call that
+               succeeded, so a value kept from an earlier run keeps its own, older date.
 
     Price basis: every price-dependent metric is computed here on `screen_price`
     (FMP profile price, the same instant as market cap; Polygon close if the profile
@@ -919,6 +984,8 @@ def enrich_with_fmp(stock: dict, ratios: dict, growth: dict,
     only the per-share inputs and balance-sheet ratios are taken from ratios-ttm.
     """
     today = today or new_york_date()
+    fetched = fetched or {}
+    ok = lambda name: fetched.get(name, True)  # noqa: E731
     profile = profile or {}
     grades = grades or {}
     targets = targets or {}
@@ -933,6 +1000,13 @@ def enrich_with_fmp(stock: dict, ratios: dict, growth: dict,
         screen_price, source = None, None
     stock["screen_price"] = screen_price
     stock["screen_price_source"] = source
+    stock["screen_price_as_of"] = (today if source == "fmp_profile" else stock.get("price_date")) if source else None
+    # --- As-of dates (FMP gives no period date for ratios-ttm or profile: the fetch day is the date) ---
+    for name, field in (("ratios", "fmp_ratios_as_of"), ("profile", "fmp_profile_as_of"),
+                        ("estimates", "estimates_as_of"), ("grades", "grades_as_of"),
+                        ("targets", "targets_as_of")):
+        if ok(name):
+            stock[field] = today
 
     # --- Per-share inputs (stored so Step 7 can re-price) ---
     eps = _number(stock.get("eps"))
@@ -1075,8 +1149,9 @@ def handler(event, context):
     polygon_key = get_polygon_key()
     trading_date = get_last_trading_day(polygon_key)
     print(f"  Stage 1: Polygon grouped daily for {trading_date}...")
-    all_prices = fetch_all_prices(polygon_key, trading_date)
-    print(f"  Got {len(all_prices)} prices")
+    business_date = new_york_date()
+    all_prices = fresh_prices(fetch_all_prices(polygon_key, trading_date), trading_date, business_date)
+    print(f"  Got {len(all_prices)} prices (trading day {trading_date})")
 
     # Load foreign filer fundamentals from monthly reference file
     # These are 20-F/6-K filers not covered by the Frames API
@@ -1085,19 +1160,11 @@ def handler(event, context):
         try:
             s3_ref = boto3.client("s3")
             ref_resp = s3_ref.get_object(Bucket=bucket, Key="reference/foreign_filer_fundamentals.json")
-            foreign_data = json.loads(ref_resp["Body"].read())
-            foreign_stocks = foreign_data.get("stocks", [])
-            # Only include foreign filers that have Polygon prices (actively traded)
-            step1_symbols = {s.get("symbol") for s in passing}
-            added = 0
-            for stock in foreign_stocks:
-                sym = stock.get("symbol", "")
-                if sym in all_prices and sym not in step1_symbols:
-                    stock["price"] = all_prices[sym]
-                    passing.append(stock)
-                    added += 1
-            if added:
-                print(f"  Loaded {added} foreign filers from reference file")
+            foreign = load_foreign_filers(json.loads(ref_resp["Body"].read()), all_prices,
+                                          {s.get("symbol") for s in passing}, business_date)
+            passing.extend(foreign)
+            if foreign:
+                print(f"  Loaded {len(foreign)} foreign filers from reference file")
         except Exception as e:
             print(f"  Note: No foreign filer reference file yet ({e})")
 
@@ -1105,10 +1172,13 @@ def handler(event, context):
     print(f"  Stage 2: Local P/E + industry-relative pre-filter...")
     candidates, all_enriched, industry_pe_median, industry_pe_q1, pe_source_by_industry = local_prefilter(passing, all_prices)
     print(f"  Pre-filter: {len(candidates)} candidates for FMP (from {len(passing)})")
+    for stock in all_enriched:
+        if stock.get("price") is not None:
+            stock["price_date"] = trading_date
+    stamp_industry_as_of(all_enriched, trading_date)
 
     # STAGE 3: FMP enrichment (parallel, rate limited) + N1 tracked-stock refresh
     fmp_key = get_fmp_key()
-    business_date = new_york_date()
     candidate_symbols = {s.get("symbol") for s in candidates}
     tracked = []
     table_name = os.environ.get("DATA_TABLE_NAME", "")
@@ -1122,6 +1192,8 @@ def handler(event, context):
                 stock = by_symbol.get(sym) or seed       # pre-screen passer keeps its EDGAR inputs
                 if all_prices.get(sym):
                     stock["price"] = all_prices[sym]
+                    stock["price_date"] = trading_date
+                    stamp_industry_as_of([stock], trading_date)
                 tracked.append(stock)
         except Exception as e:
             print(f"  WARN could not load tracked stocks for the FMP refresh: {e}")

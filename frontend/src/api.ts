@@ -59,6 +59,14 @@ export interface EpsRevision {
   base_30d_date: string | null;
   new_cut: boolean;
 }
+export interface StaleElement {
+  element: string;
+  as_of: string | null;
+  age_days: number | null;
+  max_days: number;
+  reason: 'too_old' | 'missing_as_of';
+}
+
 export interface Stock {
   symbol: string;
   company_name: string;
@@ -79,6 +87,22 @@ export interface Stock {
   sentiment_max_age_days?: number | null;
   sentiment_newest_article_at?: string | null;
   competition_as_of?: string | null;
+  price_as_of?: string | null;
+  price_stale?: boolean | null;
+  period_end?: string | null;
+  fmp_ratios_as_of?: string | null;
+  fmp_profile_as_of?: string | null;
+  estimates_as_of?: string | null;
+  grades_as_of?: string | null;
+  targets_as_of?: string | null;
+  screen_price_as_of?: string | null;
+  pe_industry_as_of?: string | null;
+  hhi_as_of?: string | null;
+  /** Elements the pipeline cleared at write time because they were older than their limit. */
+  stale_elements?: StaleElement[] | null;
+  stale_failed?: string[] | null;
+  /** Elements older than their limit today (computed by the API at read time). */
+  data_staleness?: StaleElement[] | null;
   competition_source?: string | null;
   sentiment_article_count?: number | null;
   news_price_divergence?: NewsPriceDivergence | null;

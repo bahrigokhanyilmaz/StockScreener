@@ -108,6 +108,9 @@ class StockFundamentals:
     dividend_yield: Optional[float] = None  # Annual dividend / price
     payout_ratio: Optional[float] = None  # Dividends / Net Income
 
+    # === As-of date ===
+    period_end: Optional[str] = None  # End date of the company's latest reported quarter (the TTM and balance sheet end here)
+
     def to_dict(self) -> dict:
         """Convert to dictionary for JSON serialization."""
         return asdict(self)

@@ -283,7 +283,9 @@ WIRE_SOURCES = ("business wire", "businesswire", "globenewswire", "globe newswir
                 "pr newswire", "prnewswire", "accesswire")
 # Industry HHI (Step 2 writes INDUSTRY_AVG items every run): older than this it is not used.
 # 7 days covers a long weekend plus one missed run.
-HHI_MAX_AGE_DAYS = 7
+
+
+from freshness import HHI_MAX_AGE_DAYS  # noqa: E402  (7 days, one definition for Step 6, Step 7 and the audit)
 
 
 def _now_utc() -> datetime:
@@ -300,6 +302,17 @@ def fresh_hhi_by_industry(items: list, now: datetime) -> dict:
             continue
         if 0 <= (now - updated).total_seconds() / 86400 <= HHI_MAX_AGE_DAYS:
             result[industry] = int(hhi)
+    return result
+
+
+def hhi_as_of_by_industry(items: list, now: datetime) -> dict:
+    """{industry: 'YYYY-MM-DD'} for the same items fresh_hhi_by_industry keeps: the date the HHI was computed."""
+    result = {}
+    for industry, hhi in fresh_hhi_by_industry(items, now).items():
+        for item in items:
+            if item.get("industry") == industry:
+                result[industry] = parse_utc_iso(item.get("last_updated")).date().isoformat()
+                break
     return result
 
 
@@ -485,7 +498,7 @@ def handler(event, context):
     bucket_name = os.environ.get("RAW_DATA_BUCKET")
 
     # Load HHI scores from DynamoDB industry averages (for competition assessment)
-    hhi_by_industry = {}
+    hhi_by_industry, hhi_dates = {}, {}
     table_name = os.environ.get("DATA_TABLE_NAME", "")
     if table_name:
         try:
@@ -499,6 +512,7 @@ def handler(event, context):
             )
             items = response.get("Items", [])
             hhi_by_industry = fresh_hhi_by_industry(items, start_time)
+            hhi_dates = hhi_as_of_by_industry(items, start_time)
             print(f"  Loaded HHI scores for {len(hhi_by_industry)} industries "
                   f"({len(items)} items, ignoring those older than {HHI_MAX_AGE_DAYS} days)")
         except Exception as e:
@@ -509,6 +523,7 @@ def handler(event, context):
         sic_industry = stock.get("sic_industry", "")
         if sic_industry and sic_industry in hhi_by_industry:
             stock["hhi_score"] = hhi_by_industry[sic_industry]
+            stock["hhi_as_of"] = hhi_dates.get(sic_industry)
 
     print(f"Analyzing articles for {len(stocks_with_news)} stocks using {model_id}")
 

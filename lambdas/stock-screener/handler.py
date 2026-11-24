@@ -37,6 +37,8 @@ Design Notes:
 import json
 import os
 from typing import Optional
+from freshness import stale_report
+from market_time import new_york_date
 
 # Default filters — loaded from shared config at module level.
 # In Lambda, we bundle the config file. In the API layer,
@@ -336,6 +338,20 @@ def screen_stock(stock: dict, filters: dict, thresholds: Optional[dict] = None, 
     }
 
 
+def apply_fundamentals_freshness(stocks: list, today: str) -> None:
+    """
+    A stock whose EDGAR fundamentals have no period end, or a period end more than
+    EDGAR_MAX_AGE_DAYS (180) old, cannot pass: Missing Data = FAIL. Step 1 already drops
+    them; this guards the other sources (foreign-filer file, stored items) and records
+    `stale_inputs` for the output. Mutates the screened stocks.
+    """
+    for stock in stocks:
+        report = stale_report({"eps_ttm": 1, "period_end": stock.get("period_end")}, today, ["edgar"])
+        if report:
+            stock["passes_screen"] = False
+            stock["stale_inputs"] = report
+
+
 def compute_and_persist_industry_medians(stocks: list[dict]):
     """
     Compute TRUE industry medians from the full 5,097-stock universe.
@@ -545,6 +561,10 @@ def handler(event, context):
 
     # Screen each stock
     screened = [screen_stock(stock, filters, custom_thresholds, is_prescreen_mode) for stock in stocks]
+    apply_fundamentals_freshness(screened, new_york_date())
+    stale_count = sum(1 for s in screened if s.get("stale_inputs"))
+    if stale_count:
+        print(f"  {stale_count} stocks have no EDGAR period end or one older than 180 days: cannot pass")
 
     # Categorize results
     passing = [s for s in screened if s["passes_screen"]]

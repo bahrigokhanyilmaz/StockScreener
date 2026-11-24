@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import { getIndustryAverages } from '../api.ts';
 import type { Stock, IndustryAverages } from '../api.ts';
+import { asOfText } from '../utils/freshness.ts';
 
 /**
  * MetricsGuide Component
@@ -224,6 +225,9 @@ interface IndustryMetrics {
   operating_income_growth_yoy?: number;
   revenue_growth_yoy?: number;
   sample_size?: number;
+  as_of?: string | null;
+  stale?: boolean;
+  max_age_days?: number;
 }
 
 function comparisonLabel(stockValue: number | null, industryAvg: number, type: 'max' | 'min'): { label: string; color: string } {
@@ -311,8 +315,20 @@ export default function MetricsGuide({ stock }: Props) {
           {industryName || 'Unknown'}
           {sampleSize > 0 && <span className="sample-size"> ({sampleSize} companies)</span>}
         </span>
+        {industryData && (
+          <span className={`sample-size ${industryData.stale ? 'stale-value' : ''}`}>
+            {' '}· medians computed {asOfText(industryData.as_of, Date.now())}
+            {industryData.stale ? ` · STALE (limit ${industryData.max_age_days ?? 7} days)` : ''}
+          </span>
+        )}
       </div>
 
+      <p className="data-freshness-note" style={{ color: '#64748b', fontSize: '0.7rem', margin: '0.25rem 0 0.5rem' }}>
+        Data freshness: every value carries an as-of date (see "Data as of" on the Overview tab). Limits: price,
+        FMP ratios, estimates, grades, targets and the industry P/E median 4 days; SEC financials 180 days after the
+        quarter ended; guidance 30 days; industry HHI and averages 7 days; news 14 days. Older values are cleared, and a
+        filter that needs one fails.
+      </p>
       {/* Comparison Table */}
       {loading ? (
         <p style={{ color: '#64748b', fontSize: '0.8rem', padding: '0.5rem' }}>Loading industry data...</p>

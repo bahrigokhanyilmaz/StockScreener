@@ -37,6 +37,7 @@ from boto3.dynamodb.conditions import Key, Attr
 # on the US market day, consistent with the pipeline.
 from et_date import eastern_today
 from news_select import filter_company_articles
+from freshness import INDUSTRY_AVG_MAX_AGE_DAYS, industry_avg_stale, parse_day, stale_report
 from news_text import NEWS_MAX_AGE_DAYS, is_fresh
 
 # DynamoDB
@@ -91,6 +92,23 @@ def decimal_to_float(obj):
 # ==========================================
 # ROUTE HANDLERS
 # ==========================================
+
+def attach_staleness(stock: dict, today: str) -> None:
+    """
+    `data_staleness`: the elements of a stored row that are older than their maximum age TODAY
+    (freshness.ELEMENTS). The pipeline checks at write time; this catches a row that aged since,
+    for example when a run was missed, so the UI never shows an old number as current.
+    """
+    stock["data_staleness"] = stale_report(stock, today)
+
+
+def attach_industry_staleness(row: dict, today: str) -> None:
+    """Industry averages carry the day they were computed and whether that is older than 7 days."""
+    day = parse_day(row.get("last_updated"))
+    row["as_of"] = day.isoformat() if day else None
+    row["stale"] = industry_avg_stale(row, today)
+    row["max_age_days"] = INDUSTRY_AVG_MAX_AGE_DAYS
+
 
 def get_stocks():
     """
@@ -171,6 +189,7 @@ def get_stocks():
     grace_period = int(os.environ.get("GRACE_PERIOD_DAYS", "30"))
     today_et = eastern_today()
     for s in all_stocks:
+        attach_staleness(s, today_et)
         if s.get("tracking_status") == "GRACE":
             gs = grace_start_by_symbol.get(s.get("symbol"))
             if gs:
@@ -208,7 +227,9 @@ def get_stock_detail(ticker: str):
     if not item:
         return response(404, {"error": f"Stock {ticker} not found or not tracked"})
 
-    return response(200, {"stock": decimal_to_float(item)})
+    stock = decimal_to_float(item)
+    attach_staleness(stock, eastern_today())
+    return response(200, {"stock": stock})
 
 
 def get_stock_history(ticker: str):
@@ -855,6 +876,7 @@ def get_industry_averages():
         if not industry_name:
             continue
         industries[industry_name] = decimal_to_float(item)
+        attach_industry_staleness(industries[industry_name], eastern_today())
 
     return response(200, {
         "industries": industries,

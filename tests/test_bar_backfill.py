@@ -202,12 +202,15 @@ def test_legacy_item_with_fetch_error_falls_back_to_previous_day(env_factory):
 
 
 @pytest.mark.unit
-def test_no_bars_anywhere_leaves_price_untouched(env_factory):
+def test_no_bars_anywhere_keeps_a_dated_price_and_clears_an_undated_one(env_factory):
+    # Contract changed in round 3 (C-market): a price with no date cannot be shown as current.
     env_factory(RuntimeError("x"))
-    stocks = [{"symbol": "HLIO", "price": 12.0}]
+    stocks = [{"symbol": "HLIO", "price": 12.0, "price_date": "2026-11-06"},
+              {"symbol": "OTHR", "price": 12.0}]
     out = sc.backfill_price_history(stocks, TODAY, now_utc=AFTER_SETTLE)
     assert out == {}
-    assert stocks[0]["price"] == 12.0 and "price_as_of" not in stocks[0]
+    assert stocks[0]["price"] == 12.0 and stocks[0]["price_as_of"] == "2026-11-06"
+    assert stocks[1]["price"] is None and stocks[1]["price_stale"] is True
 
 
 @pytest.mark.unit

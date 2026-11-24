@@ -46,6 +46,7 @@ from market_time import (
     new_york_date, new_york_dt, parse_utc_iso,
 )
 from guidance_penalty import guidance_is_current, guidance_penalty
+from freshness import ELEMENTS, PRICE_MAX_AGE_DAYS, age_days, apply_stale_gate
 from news_text import NEWS_MAX_AGE_DAYS, is_fresh, published_utc
 from price_signals import news_price_divergence
 
@@ -313,6 +314,12 @@ def backfill_price_history(scored_stocks: list, today: str, now_utc=None):
     for s in scored_stocks:
         bc = canonical.get(s.get("symbol"))
         if bc is None:
+            # No bar from FMP and none stored: the price the stock arrived with is only usable
+            # with a date, and only inside the maximum age.
+            as_of = s.get("price_as_of") or s.get("price_date")
+            if s.get("price") is not None:
+                s["price_as_of"] = as_of
+                _apply_price_age(s, as_of, ny_today)
             continue
         bar_date, close = bc
         s["price"] = close
@@ -320,7 +327,45 @@ def backfill_price_history(scored_stocks: list, today: str, now_utc=None):
         shares = s.get("shares_implied")
         if _is_num(shares) and shares > 0:
             s["market_cap"] = round(shares * close)
+        _apply_price_age(s, bar_date, ny_today)
     return {sym: c for sym, (_, c) in canonical.items()}
+
+
+def _apply_price_age(stock: dict, as_of, today: str) -> None:
+    """
+    A price older than PRICE_MAX_AGE_DAYS (4) is not shown as current: price and market_cap
+    become None, `price_stale` is True and `price_as_of` keeps the date of the last close so the
+    UI can say how old it was.
+    """
+    age = age_days(as_of, today)
+    if age is None or not 0 <= age <= PRICE_MAX_AGE_DAYS:
+        stock["price"] = None
+        stock["market_cap"] = None
+        stock["price_stale"] = True
+        print(f"    {stock.get('symbol')}: price from {as_of} is {age} days old (limit {PRICE_MAX_AGE_DAYS}): cleared")
+    else:
+        stock["price_stale"] = False
+
+
+STALE_PRICE_DEPENDENT = ("pe_ratio", "forward_pe", "peg_ratio", "price_to_fcf", "price_to_sales",
+                         "target_price_upside")
+
+
+def apply_freshness_gate(stock: dict, today: str) -> None:
+    """
+    Set every stale input of the stock to None (freshness.ELEMENTS: EDGAR period end, FMP ratios,
+    profile, estimates, growth period, grades, targets, industry P/E median) and record them in
+    `stale_elements`. A stale element that feeds a hard filter also fails the screen
+    (`stale_failed`, Missing Data = FAIL); the analyst elements are soft and do not.
+    """
+    report = apply_stale_gate(stock, today)
+    stock["stale_elements"] = report
+    hard = [r["element"] for r in report if ELEMENTS[r["element"]]["hard"]]
+    if hard:
+        stock["stale_failed"] = hard
+        if stock.get("passes_screen"):
+            stock["passes_screen"] = False
+            print(f"    {stock.get('symbol')}: stale {hard} -> fails the screen")
 
 
 CALC_VERSION = 2
@@ -338,6 +383,9 @@ CARRIED_LATEST_FIELDS = (
     "peg_ratio", "eps_growth_fy", "revenue_growth_fy", "growth_fy_period",
     "eps_growth_basis", "revenue_growth_basis", "pe_industry_median",
     "estimates", "shares_implied",
+    # as-of dates travel with the values they date (freshness.py)
+    "period_end", "fmp_ratios_as_of", "fmp_profile_as_of", "estimates_as_of", "grades_as_of",
+    "targets_as_of", "screen_price_as_of", "pe_industry_as_of",
 )
 # Stored field renamed (it always held the industry median, not Q1). Legacy LATEST items
 # keep the old name until Step 7 rewrites them, so the old name is still read here.
@@ -368,6 +416,14 @@ def recompute_valuation_fields(stock: dict) -> None:
     (no valuation_price, so the integrity audit shows it is not on the new basis).
     """
     price = stock.get("price")
+    if stock.get("price_stale"):
+        # No current price: nothing priced on it can be shown, and the price-dependent filters fail.
+        for field in STALE_PRICE_DEPENDENT:
+            stock[field] = None
+        stock["valuation_price"] = None
+        stock["valuation_failed"] = ["price_stale"]
+        stock["passes_screen"] = False
+        return
     if not _is_num(price) or price <= 0:
         return
     if not any(_is_num(stock.get(k)) for k in _VALUATION_INPUTS):
@@ -972,6 +1028,18 @@ def persist_to_dynamodb(scored_stocks: list, today: str):
                 "price_as_of": stock.get("price_as_of"),
                 "market_cap": stock.get("market_cap"),
                 "shares_implied": stock.get("shares_implied"),
+                "price_stale": stock.get("price_stale"),
+                "period_end": stock.get("period_end"),
+                "fmp_ratios_as_of": stock.get("fmp_ratios_as_of"),
+                "fmp_profile_as_of": stock.get("fmp_profile_as_of"),
+                "estimates_as_of": stock.get("estimates_as_of") or estimates_as_of,
+                "grades_as_of": stock.get("grades_as_of"),
+                "targets_as_of": stock.get("targets_as_of"),
+                "screen_price_as_of": stock.get("screen_price_as_of"),
+                "pe_industry_as_of": stock.get("pe_industry_as_of"),
+                "hhi_as_of": stock.get("hhi_as_of"),
+                "stale_elements": stock.get("stale_elements"),
+                "stale_failed": stock.get("stale_failed"),
                 "estimates": snapshot,
                 "investability_score": stock.get("investability_score"),
                 "fundamental_score": stock.get("fundamental_score"),
@@ -1425,6 +1493,9 @@ def handler(event, context):
         print("All stocks have descriptions from enrichment step")
     # Enrich with SEC SIC industry labels (for industry comparison matching)
     enrich_with_sic_industry(stocks)
+    # Stale inputs become None (and fail the hard filters they feed) before anything is priced
+    for stock in stocks:
+        apply_freshness_gate(stock, today)
     # Backfill 30-day price history from FMP (for trend detection). This sets the
     # canonical price, so everything price-dependent is computed after it.
     backfill_price_history(stocks, today)

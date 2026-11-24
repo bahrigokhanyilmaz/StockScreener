@@ -135,6 +135,7 @@ def handler(event, context):
             "provider": provider.name,
             "universe_size": len(universe),
             "stocks_with_data": len(results_dicts),
+            "period_end_excluded": getattr(provider, "stale_excluded", {}),
             "duration_seconds": duration_seconds,
             "timestamp": end_time.isoformat(),
         },

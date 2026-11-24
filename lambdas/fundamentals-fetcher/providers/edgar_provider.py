@@ -19,6 +19,7 @@ from typing import Optional
 import requests as http_requests
 
 from providers.base import DataProvider, StockFundamentals, ProviderError
+from freshness import EDGAR_MAX_AGE_DAYS, age_days
 
 
 def _today() -> date:
@@ -202,6 +203,7 @@ class EdgarProvider(DataProvider):
         self._cik_to_company: dict[int, str] = {}
         self._latest_quarter: str = ""            # frame name of the newest quarter with coverage
         self._latest_ends: dict[int, str] = {}    # CIK -> period end in that frame (first tag wins)
+        self.stale_excluded: dict = {}            # reason -> count of stocks dropped for an old or missing period end
         self.ttm_stats: dict = {}                 # per metric: companies by TTM source (see _build_ttm)
         self.backfill_stats: dict = {}            # companyfacts recoveries by field (see backfill)
 
@@ -791,6 +793,9 @@ class EdgarProvider(DataProvider):
 
         # Backfill stocks with missing metrics from non-standard fiscal years
         self._backfill_missing_from_companyfacts(results)
+        # Every stock carries the end date of its latest quarter; fundamentals older than
+        # EDGAR_MAX_AGE_DAYS (or undated) are not passed on as current.
+        results = self._apply_period_end(results)
 
         # Coverage report: log how many stocks have data for each key metric
         total = len(results)
@@ -814,6 +819,29 @@ class EdgarProvider(DataProvider):
                 print(f"    {label:<12s}: {has_data:>5d}/{total} ({pct:.1f}%){flag}")
 
         return results
+
+    def _apply_period_end(self, results: list) -> list:
+        """
+        Set `period_end` (the company's latest reported quarter end) on each stock and drop the
+        ones whose period ended more than EDGAR_MAX_AGE_DAYS ago or has no date: 90 days of
+        quarter + 90 days of the 10-K deadline. Counts per reason are kept in `stale_excluded`.
+        """
+        kept = []
+        self.stale_excluded = {"too_old": 0, "no_period_end": 0}
+        for stock in results:
+            if getattr(stock, "period_end", None) is None:
+                stock.period_end = self._latest_ends.get(self._ticker_to_cik.get(stock.symbol))
+            age = age_days(stock.period_end, _today())
+            if age is None or age < 0:
+                self.stale_excluded["no_period_end"] += 1
+            elif age > EDGAR_MAX_AGE_DAYS:
+                self.stale_excluded["too_old"] += 1
+            else:
+                kept.append(stock)
+        if self.stale_excluded["too_old"] or self.stale_excluded["no_period_end"]:
+            print(f"  Excluded {self.stale_excluded['too_old']} stocks with a latest quarter older than "
+                  f"{EDGAR_MAX_AGE_DAYS} days and {self.stale_excluded['no_period_end']} with no period end")
+        return kept
 
     @staticmethod
     def _needs_icr(stock) -> bool:
@@ -912,6 +940,8 @@ class EdgarProvider(DataProvider):
                 return
             # Every recovered value must end at the same quarter as the bulk Frames data.
             latest_end = self._latest_ends.get(cik) or facts_end
+            if getattr(stock, "period_end", None) is None:
+                stock.period_end = latest_end
             def compute_ttm_from_facts(facts_: dict, tag: str, unit: str = "USD"):
                 return ttm_from_companyfacts(facts_, tag, unit, latest_end)
             # Shares: latest instant value (not a TTM)

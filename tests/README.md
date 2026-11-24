@@ -19,7 +19,7 @@ Principle #14), the suite MUST pass before every deploy.
 ./scripts/run_tests.sh -m integration  # cross-step / DynamoDB tests
 ```
 
-Frontend only: `cd frontend && npm test` (Vitest, `frontend/src/__tests__/`: `utils/history.ts`, `utils/signals.ts` (DIV, G▼, A▼, T▼, E▼), `utils/analyst.ts` formatters, and `renderToString` safety tests of `ScoreHistoryChart` and `SignalsCell`). Install once with `cd frontend && npm install`.
+Frontend only: `cd frontend && npm test` (Vitest, `frontend/src/__tests__/`: `utils/history.ts`, `utils/signals.ts` (DIV, G▼, A▼, T▼, E▼), `utils/analyst.ts` formatters, `utils/news.ts`, `utils/freshness.ts` (as-of text, price cell, staleness note, data-as-of rows), and `renderToString` safety tests of `ScoreHistoryChart` and `SignalsCell`). Install once with `cd frontend && npm install`.
 
 ## Layout
 
@@ -41,6 +41,7 @@ Frontend only: `cd frontend && npm test` (Vitest, `frontend/src/__tests__/`: `ut
 | `test_news_contracts.py` | Recorded HLIO/INTU/YALA responses: 30-day guidance window vs 7-day trigger, FMP batch starvation, title-only items, TickerTick paging (`last`), API fallback company filter, competition clamp, EDGAR annual-row end-date validation, news_select/news_text vendoring |
 | `test_backfill_guidance.py` | `scripts/backfill_guidance.py`: dry run writes nothing, conditional write, cap, symbols filter, before-close refusal |
 | `test_news_freshness.py` | Round 3 C (time frozen at 2026-11-22): 14-day window and boundaries, undated/future articles, `split_by_freshness` (FMP + TickerTick, evidence-only), sentiment neutral with no fresh article, stale-positive regression, HHI age, competition source, ARTICLES rewritten when empty, risk-flag evidence age, API window, `audit_news` |
+| `test_data_freshness.py` | Round 3 C-market (time frozen at 2026-11-22): `freshness.py` numbers, boundaries and gate; Step 1 `period_end` (drop > 180 days or undated, companyfacts-dated); Step 3 `fresh_prices`, per-endpoint as-of stamping, foreign-filer file/stock age, industry P/E as-of; Step 4 `apply_fundamentals_freshness`; Step 7 gate per element, stale price clearing, persisted as-of fields, handler wiring; HHI as-of; API `data_staleness` and industry `stale`; `audit_freshness` / `audit_industry_avg`; guidance 30 days; vendored-copy equality |
 | `test_news_fetcher_budget.py` | Step 5 handler: HLIO end to end, n=50, 45-call cap, start-to-start pacing, 420 s budget, remaining-time guard, UTC timestamps |
 | `test_guidance.py` | Guidance parser (fences, invalid JSON, NaN, enum + evidence gating), input builder (real HLIO transcript), idempotency, cap/priority, fake-Bedrock extraction, handler wiring |
 | `test_guidance_penalty.py` | Component points, cap 15, confidence, 30-day decay, verdict gating, score stays in [0,100], no bonus |

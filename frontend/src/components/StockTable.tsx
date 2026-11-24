@@ -4,6 +4,7 @@ import type { TrendData } from '../utils/trends.ts';
 import { activeSignalCount } from '../utils/signals.ts';
 import SignalsCell from './SignalsCell.tsx';
 import { targetCell } from '../utils/analyst.ts';
+import { priceCell } from '../utils/freshness.ts';
 
 /**
  * StockTable Component
@@ -210,6 +211,10 @@ function renderTrendCell(trend: TrendData | undefined) {
   );
 }
 
+function priceCellFor(stock: Stock) {
+  return priceCell(stock, Date.now());
+}
+
 export default function StockTable({ stocks, trends, ownedSymbols, industryAverages, selectedTicker, onSelectStock, onBuy, onRelease, onToggleMark }: Props) {
   const [sortCol, setSortCol] = useState<string>('investability_score');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
@@ -408,7 +413,9 @@ export default function StockTable({ stocks, trends, ownedSymbols, industryAvera
                     ? `${stock.mark_change_pct >= 0 ? '+' : ''}${stock.mark_change_pct.toFixed(1)}%`
                     : '—'}
                 </td>
-                <td>${formatNum(stock.price)}</td>
+                <td className={priceCellFor(stock).stale ? 'stale-value' : undefined} title={priceCellFor(stock).tooltip}>
+                  {priceCellFor(stock).text}{priceCellFor(stock).stale && priceCellFor(stock).text !== 'stale' ? ' ⚠' : ''}
+                </td>
                 <td>{formatMarketCap(stock.market_cap)}</td>
                 <td>{renderTrendCell(trends[stock.symbol])}</td>
                 <td style={{ color: metricColor('pe_ratio', stock.pe_ratio) }}>{formatNum(stock.pe_ratio, 1)}</td>

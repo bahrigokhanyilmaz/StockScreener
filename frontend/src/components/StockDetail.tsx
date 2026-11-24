@@ -6,6 +6,7 @@ import type { TrendData } from '../utils/trends.ts';
 import { scoreColor } from '../utils/history.ts';
 import ScoreHistoryChart from './ScoreHistoryChart.tsx';
 import { epsRevisionLines, growthBasisLabel, noRatingNote, priceBasisLine } from '../utils/analyst.ts';
+import { dataAsOfRows, stalenessNote } from '../utils/freshness.ts';
 import { daysSince, divergenceMessage, guidanceLines, isArticleScored, isNegativeGuidance } from '../utils/signals.ts';
 import { NO_FRESH_NEWS_TEXT, articleAgeLabel, newsAsOfLabel, parseArticleTime } from '../utils/news.ts';
 import MetricsGuide from './MetricsGuide.tsx';
@@ -181,6 +182,8 @@ export default function StockDetail({ ticker, onClose }: Props) {
 
           {/* Analyst, EPS revisions, price basis */}
           <AnalystBlock stock={stock} />
+          {/* As-of date of every data element */}
+          <DataAsOfBlock stock={stock} />
           {/* Earnings Guidance */}
           {stock.guidance_signal && <GuidanceBlock signal={stock.guidance_signal} />}
 
@@ -343,6 +346,22 @@ function sentimentCaption(stock: Stock): string | undefined {
 }
 
 const GUIDANCE_VERDICT_COLOR: Record<string, string> = { negative: '#ef4444', neutral: '#f59e0b', positive: '#22c55e' };
+
+function DataAsOfBlock({ stock }: { stock: Stock }) {
+  const rows = dataAsOfRows(stock, Date.now());
+  const note = stalenessNote(stock);
+  return (
+    <div className="guidance-block data-asof-block">
+      <h4>Data as of</h4>
+      {note && <div className="guidance-meta stale-value">{note}. A stale value is cleared and, where a filter needs it, the stock fails (missing data = fail).</div>}
+      {rows.map(r => (
+        <div key={r.label} className={`guidance-meta ${r.stale ? 'stale-value' : ''}`}>
+          {r.label}: {r.text}{r.stale ? ' · STALE' : ''}
+        </div>
+      ))}
+    </div>
+  );
+}
 
 function AnalystBlock({ stock }: { stock: Stock }) {
   const grades = stock.analyst_grades ?? [];

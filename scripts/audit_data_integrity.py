@@ -28,6 +28,7 @@ from market_time import (  # noqa: E402
     is_bar_final, latest_final_session_date, new_york_date, parse_utc_iso, previous_weekday,
 )
 from news_text import NEWS_MAX_AGE_DAYS, article_age_days, published_utc  # noqa: E402
+from freshness import industry_avg_stale, stale_report  # noqa: E402
 
 # A stored as-of date older than this is stale. 4 days = a long weekend (Fri run, Tue close) with no missed run.
 NEWS_AS_OF_MAX_DAYS = 4
@@ -307,6 +308,43 @@ def audit_news(latest_items, articles_by_symbol, today=None):
     return issues
 
 
+def audit_freshness(latest_items, today=None):
+    """
+    Market, fundamental and analyst staleness (round 3, section C-market). Pure function.
+    Flags every stored element that is older than its maximum age (freshness.ELEMENTS) or has data
+    but no as-of date, plus the pipeline's own `price_stale` marker. MED gates the audit; a price,
+    EDGAR period or fetch date more than 3 times its maximum is HIGH.
+    LATEST rows written before the as-of fields existed are reported until the next pipeline run.
+    """
+    today = today or datetime.now(timezone.utc).date()
+    issues = []
+    for s in latest_items:
+        sym = s.get("symbol")
+        for r in stale_report(s, today):
+            if r["reason"] == "missing_as_of":
+                issues.append({"severity": "MED", "symbol": sym,
+                               "message": f"[{r['element']}] missing as-of date (max age {r['max_days']} days); "
+                                          f"row written before as-of dates, or the fetch never succeeded"})
+            else:
+                sev = "HIGH" if r["age_days"] > 3 * r["max_days"] else "MED"
+                issues.append({"severity": sev, "symbol": sym,
+                               "message": f"[{r['element']}] as of {r['as_of']} is {r['age_days']} days old "
+                                          f"(max {r['max_days']})"})
+        if s.get("price_stale"):
+            issues.append({"severity": "MED", "symbol": sym,
+                           "message": f"price_stale: last close {s.get('price_as_of')} is older than the maximum; "
+                                      f"price and market cap were cleared"})
+    return issues
+
+
+def audit_industry_avg(items, today=None):
+    """INDUSTRY_AVG items whose `last_updated` is missing or older than INDUSTRY_AVG_MAX_AGE_DAYS (7)."""
+    today = today or datetime.now(timezone.utc).date()
+    return [{"severity": "MED", "symbol": f"INDUSTRY_AVG#{i.get('industry') or i.get('PK', '')}",
+             "message": f"industry averages last_updated {i.get('last_updated')} is missing or older than 7 days"}
+            for i in items if industry_avg_stale(i, today)]
+
+
 def _scan(table, **kw):
     r = table.scan(**kw); items = r.get("Items", [])
     while r.get("LastEvaluatedKey"):
@@ -353,6 +391,9 @@ def main():
     articles = {s.get("symbol"): table.get_item(Key={"PK": f"STOCK#{s.get('symbol')}", "SK": "ARTICLES"}).get("Item")
                 for s in latest}
     issues += audit_news(latest, articles)
+    issues += audit_freshness(latest)
+    issues += audit_industry_avg(_scan(table, FilterExpression=Attr("PK").begins_with("INDUSTRY_AVG#"),
+                                       ProjectionExpression="PK, industry, last_updated"))
     orphans = find_orphans(table)
 
     if as_json:
