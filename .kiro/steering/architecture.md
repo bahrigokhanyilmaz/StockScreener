@@ -472,6 +472,17 @@ The Step 7 gate still runs after the carry and clears anything past its limit, s
 
 UI: "Data as of" has a "Fundamental score" row; the API returns `data_staleness` for it. Audit: `audit_freshness` flags a stored `fundamental_score` older than 4 days or undated (element `fundamental_score` in `ELEMENTS`).
 
+**Round 3 open items (NOT CHECKED, no value is asserted):**
+- `fundamental_score` older than 4 days is kept and flagged, not zeroed (zeroing removes up to 60 investability points from every GRACE stock). Which one is wanted: NOT DECIDED. Tracked stocks whose carried score is older than 4 days: NOT CHECKED.
+- Live count of tracked rows that the new carry rules stop carrying: NOT CHECKED. Stored rows have no as-of dates for several groups, so after the first run those groups are not carried for GRACE stocks until Step 3 refreshes them. Effect on pass/fail of the 86 tracked stocks: NOT CHECKED (dry run over the 2026-11-20 inputs).
+- `_refresh_latest_valuation` (Step 3, dropped tracked stocks) updates `pe_ratio` and `price_to_fcf` on LATEST without its own as-of; Step 7 clears them if the EDGAR or ratio dates are stale.
+- FMP `ratios-ttm` and `profile` carry no period date; the quarter FMP's TTM ratios cover is NOT CHECKED.
+- The API computes the age with `eastern_today()`, which is the Pacific date; between 21:00 and 24:00 Pacific the age can be one day lower than the New York date gives.
+- `fcf = ocf - (capex or 0)` treats a missing capex as zero, so FCF is overstated for stocks with OCF and no capex TTM (pre-existing; count NOT CHECKED).
+- ICR for stocks with D/E <= 1.0 is now mostly None (shown in the UI only; no filter uses it). Downstream effect of `eps_growth_yoy` / `revenue_growth_yoy` being None more often (INTU, SCSC, EEFT): Step 4 and Step 7 not re-run, NOT CHECKED.
+- Bedrock cost effect of about 22% fewer analysed articles (565 of 724 on 2026-11-20): not priced.
+- Cause of 18 of 86 tracked stocks having estimates 5-11 days old (measured 2026-11-24): NOT CHECKED.
+- `cdk synth` / `cdk diff`: not run for these doc changes; resource change recorded so far: `stock-screener-fundamentals-fetcher` Timeout 600 to 900 s.
 ### Interest Coverage Ratio (D/E Override)
 
 ```
@@ -703,14 +714,14 @@ Architecture:
   `requests-mock` for Polygon/FMP, `monkeypatch` to freeze time.
 - Coverage today: TTM period rule and companyfacts recovery (`test_edgar_ttm.py`), analyst/valuation/thin-rule contracts replayed from recorded FMP responses (`test_analyst.py`, `test_valuation.py`, `test_contract_fmp.py`, fixtures in `tests/fixtures/contracts/`), Step 3 runtime with a virtual clock (`test_enrichment_runtime.py`), Step 7 recompute and score adjustments (`test_step7_valuation.py`, `test_score_adjustments.py`), analyst alerts (`test_analyst_alerts.py`), news/guidance windows and paging (`test_news_contracts.py`, `test_backfill_guidance.py`), API pass-through of the new fields (`test_api_analyst_passthrough.py`), enrichment trading-day (holiday regression), TRACKING field
   preservation across Step 7/8 (mark + first_tracked regressions), market-gate
-  decisions, screening filter logic, bar finality / price canonicalisation (`test_market_time.py`, `test_bar_backfill.py`), estimate snapshots (`test_estimates.py`), the repair script, divergence/aggregation/news selection, guidance extraction + penalty + persistence + API pass-through (`test_guidance*.py`), and a Jest test asserting the Scheduler schedule. Every new change adds/extends tests for its
+  decisions, screening filter logic, bar finality / price canonicalisation (`test_market_time.py`, `test_bar_backfill.py`), estimate snapshots (`test_estimates.py`), the repair script, divergence/aggregation/news selection, guidance extraction + penalty + persistence + API pass-through (`test_guidance*.py`), a Jest test asserting the Scheduler schedule (and the Step 1 timeout of 900 s), and the round 3 freshness suites with time frozen at 2026-11-22 (`test_news_freshness.py`, `test_data_freshness.py`, `test_carry_forward_freshness.py`, frontend `news.test.ts`, `freshness.test.ts`). Last recorded results (commit 4a93a86): pytest 649 passed, jest 12 passed, vitest 65 passed, `tsc --noEmit` clean, `npm run build` built. Every new change adds/extends tests for its
   blast radius; every fixed bug gets a regression test that fails on old code.
 - A `PostFileSave` hook (`.kiro/hooks/test-on-handler-save.json`) runs the suite
   automatically when any `lambdas/**/handler.py` is saved.
 - **Data-integrity audit** (`scripts/audit_data_integrity.py`): checks every
   tracked stock in the LIVE table against documented invariants (hard filters +
   overrides, sanity ranges, PEG↔forward-PE consistency, market-cap floor, data
-  recency, orphan items, `calc_version == 2`, forward P/E and target upside against `valuation_price`, target count >= 1, no value in a field listed in `estimate_thin`). Run manually (`--json` for machine output) or via the
+  recency, orphan items, `calc_version == 2`, forward P/E and target upside against `valuation_price`, target count >= 1, no value in a field listed in `estimate_thin`; round 3 freshness checks: `audit_freshness` (every element older than its max age, any element with data and no as-of date, `price_stale`, `fundamental_score` older than 4 days or undated), `audit_industry_avg` (INDUSTRY_AVG older than 7 days), `audit_news` (see "Data Freshness: News..."). Rows written before the as-of fields existed are reported MED until the next run; the audit has been run against fixtures only, not the live table after this change: NOT CHECKED). Run manually (`--json` for machine output) or via the
   `audit-after-task` hook. Logic is unit-tested in `tests/test_data_integrity.py`.
   Scope limit: validates data IN DynamoDB against the rules — it cannot catch bad
   data from sources (FMP/EDGAR) or logic with no checkable DB trace.

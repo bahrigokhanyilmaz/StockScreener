@@ -139,7 +139,7 @@ const METRIC_DEFINITIONS: MetricDefinition[] = [
     name: 'Revenue Growth — Trailing (Rev ←)',
     shortName: 'Rev ← (trailing)',
     definition: 'How much the company\'s top-line sales grew compared to last year, from actual filings. Backward-looking. Shown for context only — it is NOT a screening filter.',
-    formula: '(Current TTM Revenue - Prior TTM Revenue) / Prior TTM Revenue (SEC filings; the stock panel shows the basis)',
+    formula: '(Current TTM Revenue - Prior TTM Revenue) / Prior TTM Revenue (SEC filings; the stock panel shows the basis). Each TTM must end at the company\'s latest reported quarter (four consecutive quarters, Q4 derived from the annual figure); if it cannot, the value is blank, never an older period.',
     threshold: 'Not filtered (display only)',
     increasing: 'Demand accelerating. Company is gaining market share or expanding into new markets. Combined with stable margins, this drives sustainable growth.',
     decreasing: 'Demand slowed last year. Could signal market saturation, competitive losses, or macro headwinds. We now screen on forward revenue growth instead.',
@@ -328,7 +328,7 @@ export default function MetricsGuide({ stock }: Props) {
         FMP ratios, estimates, grades, targets and the industry P/E median 4 days; SEC financials 180 days after the
         quarter ended; guidance 30 days; industry HHI and averages 7 days; news 14 days. Older values are cleared, and a
         filter that needs one fails. A value kept from the previous run keeps its own older date and is carried only inside
-        these limits; the fundamental score of a stock that skipped screening shows its date and is flagged after 4 days.
+        these limits; the fundamental score of a stock that skipped screening shows its date and is flagged after 4 days. Trailing-12-month figures always end at the latest reported quarter or are blank.
       </p>
       {/* Comparison Table */}
       {loading ? (
