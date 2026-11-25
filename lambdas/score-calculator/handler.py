@@ -46,7 +46,10 @@ from market_time import (
     new_york_date, new_york_dt, parse_utc_iso,
 )
 from guidance_penalty import guidance_is_current, guidance_penalty
-from freshness import ELEMENTS, PRICE_MAX_AGE_DAYS, age_days, apply_stale_gate
+from freshness import (
+    CARRY_GROUPS, ELEMENTS, FUNDAMENTAL_SCORE_MAX_AGE_DAYS, PRICE_MAX_AGE_DAYS, age_days, apply_stale_gate,
+    is_fresh as date_is_fresh,
+)
 from news_text import NEWS_MAX_AGE_DAYS, is_fresh, published_utc
 from price_signals import news_price_divergence
 
@@ -1043,6 +1046,8 @@ def persist_to_dynamodb(scored_stocks: list, today: str):
                 "estimates": snapshot,
                 "investability_score": stock.get("investability_score"),
                 "fundamental_score": stock.get("fundamental_score"),
+                "fundamental_score_as_of": stock.get("fundamental_score_as_of"),
+                "fundamental_score_stale": stock.get("fundamental_score_stale"),
                 "sentiment_score": stock.get("sentiment", {}).get("sentiment_score"),
                 "sentiment_confidence": stock.get("sentiment", {}).get("confidence"),
                 "sentiment_as_of": stock.get("sentiment", {}).get("as_of"),
@@ -1127,6 +1132,8 @@ def persist_to_dynamodb(scored_stocks: list, today: str):
                 "date": today,
                 "investability_score": stock.get("investability_score"),
                 "fundamental_score": stock.get("fundamental_score"),
+                "fundamental_score_as_of": stock.get("fundamental_score_as_of"),
+                "fundamental_score_stale": stock.get("fundamental_score_stale"),
                 "sentiment_score": stock.get("sentiment", {}).get("sentiment_score"),
                 "price": stock.get("price"),
                 "price_as_of": stock.get("price_as_of"),
@@ -1356,12 +1363,26 @@ BACKFILL_PROJECTION = ", ".join(dict.fromkeys((
     "weburl", "sector", "industry", *CARRIED_LATEST_FIELDS, *_LEGACY_FIELDS)))
 
 
-def backfill_from_latest(stocks: list):
+_GROUP_FIELDS = {f for g in CARRY_GROUPS.values() for f in (*g["values"], *g["as_of"])}
+def _group_as_of(name: str, item: dict):
+    """The date the group's values were fetched, read from `item` (estimates fall back to the snapshot)."""
+    if name == "estimates":
+        return ELEMENTS["estimates"]["as_of"](item)
+    return item.get(CARRY_GROUPS[name]["as_of"][0])
+def _group_has_value_today(name: str, stock: dict) -> bool:
+    g = CARRY_GROUPS[name]
+    if any(stock.get(k) is not None for k in g["anchor"]):
+        return True
+    return name == "estimates" and has_estimate_data(stock.get("estimates"))
+def backfill_from_latest(stocks: list, today: str = None):
     """
-    For tracked stocks that bypassed Steps 2-4 (came directly from news→sentiment),
-    backfill their fundamental_score, metrics, estimate snapshot and shares_implied
-    from their existing DynamoDB LATEST item.
+    For tracked stocks that bypassed Steps 2-4 (came directly from news→sentiment), backfill
+    fundamental_score and the descriptive fields from their existing DynamoDB LATEST item, then
+    carry the dated groups (_carry_forward_enrichment). `fundamental_score_as_of` is the day Step 4
+    computed the score: today for a fresh score, the stored date for a carried one (None when the
+    stored row has no date); `fundamental_score_stale` is True beyond FUNDAMENTAL_SCORE_MAX_AGE_DAYS.
     """
+    today = today or eastern_today()
     table_name = os.environ.get("DATA_TABLE_NAME", "")
     if table_name:
         _table = dynamodb.Table(table_name)
@@ -1371,51 +1392,68 @@ def backfill_from_latest(stocks: list):
                 try:
                     resp = _table.get_item(
                         Key={"PK": f"STOCK#{symbol}", "SK": "LATEST"},
-                        ProjectionExpression=BACKFILL_PROJECTION,
+                        ProjectionExpression=", ".join(dict.fromkeys(
+                            ("fundamental_score", "fundamental_score_as_of", *BACKFILL_PROJECTION.split(", ")))),
                     )
                     existing = resp.get("Item", {})
                     if existing:
                         for key, val in existing.items():
-                            if key not in ("PK", "SK") and stock.get(key) is None:
-                                if isinstance(val, (dict, list)):
-                                    stock[key] = _from_decimal(val)  # nested Decimals break the Lambda JSON response
-                                else:
-                                    stock[key] = float(val) if isinstance(val, (int, float)) or (hasattr(val, 'is_finite') and val.is_finite()) else val
-                        _apply_legacy_renames(stock)
+                            if key in ("PK", "SK") or key in _GROUP_FIELDS or key in _LEGACY_FIELDS or stock.get(key) is not None:
+                                continue  # dated groups are carried by _carry_forward_enrichment
+                            if isinstance(val, (dict, list)):
+                                stock[key] = _from_decimal(val)  # nested Decimals break the Lambda JSON response
+                            else:
+                                stock[key] = float(val) if isinstance(val, (int, float)) or (hasattr(val, 'is_finite') and val.is_finite()) else val
+                        if stock.get("fundamental_score") is not None:
+                            stock["fundamental_score_as_of"] = existing.get("fundamental_score_as_of")
                         print(f"    Backfilled {symbol} from DynamoDB (fundamental_score={existing.get('fundamental_score')})")
                 except Exception as e:
                     print(f"    Warning: Could not backfill {symbol}: {e}")
-        _carry_forward_enrichment(_table, stocks)
-
-
-def _carry_forward_enrichment(table, stocks: list):
+        _carry_forward_enrichment(_table, stocks, today)
+    for stock in stocks:
+        if stock.get("fundamental_score") is None:
+            continue
+        stock.setdefault("fundamental_score_as_of", today)
+        stock["fundamental_score_stale"] = not date_is_fresh(
+            stock["fundamental_score_as_of"], FUNDAMENTAL_SCORE_MAX_AGE_DAYS, today)
+def _carry_forward_enrichment(table, stocks: list, today: str = None):
     """
     LATEST is rewritten whole each run, so a stock whose FMP calls failed today (no
-    shares_implied, empty snapshot, no analyst or estimate fields) would lose the values
-    stored yesterday. Carry them forward instead. Step 3 clears a stored field only when
-    every FMP call for the stock succeeded, so a field that is still on LATEST was last
-    seen valid; estimates_as_of keeps showing the snapshot's real age.
+    shares_implied, empty snapshot, no analyst or estimate fields) or that bypassed Steps 2-4
+    would lose the values stored yesterday. Carry them, group by group (freshness.CARRY_GROUPS):
+    a group is copied only when none of its anchor fields has a value today (a group never mixes
+    two fetch days), only while its stored as-of date is within the group's maximum age, and with
+    that stored date (never relabelled as today). A stored value with no date is not carried.
     """
+    today = today or eastern_today()
     for stock in stocks:
         symbol = stock.get("symbol", "")
         if not symbol:
             continue
+        wanted = [n for n in CARRY_GROUPS if not _group_has_value_today(n, stock)]
+        if not wanted:
+            continue
         try:
             prev = table.get_item(
                 Key={"PK": f"STOCK#{symbol}", "SK": "LATEST"},
-                ProjectionExpression=", ".join((*CARRIED_LATEST_FIELDS, *_LEGACY_FIELDS)),
+                ProjectionExpression=", ".join(dict.fromkeys(
+                    (*CARRIED_LATEST_FIELDS, *sorted(_GROUP_FIELDS), *_LEGACY_FIELDS))),
             ).get("Item", {})
         except Exception as e:
             print(f"    Warning: Could not carry forward {symbol}: {type(e).__name__}")
             continue
         prev = _from_decimal(prev)
         _apply_legacy_renames(prev)
-        for key in CARRIED_LATEST_FIELDS:
-            if key == "estimates":
-                if not has_estimate_data(stock.get("estimates")) and has_estimate_data(prev.get("estimates")):
-                    stock["estimates"] = prev["estimates"]
-            elif stock.get(key) is None and prev.get(key) is not None:
-                stock[key] = prev[key]
+        for name in wanted:
+            g = CARRY_GROUPS[name]
+            if not date_is_fresh(_group_as_of(name, prev), g["max_days"], today):
+                continue
+            for key in (*g["values"], *g["as_of"]):
+                if key == "estimates":
+                    if has_estimate_data(prev.get("estimates")):
+                        stock["estimates"] = prev["estimates"]
+                elif prev.get(key) is not None and (key in g["as_of"] or stock.get(key) is None):
+                    stock[key] = prev[key]
 def _carry_forward_guidance(table, stocks: list, today: str):
     """
     LATEST is rewritten whole each run, so a guidance_signal extracted on earnings
@@ -1467,7 +1505,7 @@ def handler(event, context):
 
     print(f"Calculating investability scores for {len(stocks)} stocks...")
 
-    backfill_from_latest(stocks)
+    backfill_from_latest(stocks, today)
     if os.environ.get("DATA_TABLE_NAME"):
         _carry_forward_guidance(dynamodb.Table(os.environ["DATA_TABLE_NAME"]), stocks, today)
 

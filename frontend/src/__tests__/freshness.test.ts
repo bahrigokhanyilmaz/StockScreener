@@ -57,9 +57,16 @@ describe('dataAsOfRows', () => {
   it('has one row per element with its as-of text', () => {
     const rows = dataAsOfRows(stock, NOW);
     expect(rows.map(r => r.label)).toEqual(['Price', 'Financials (SEC)', 'Ratios (FMP)', 'Company profile / shares',
-      'Analyst estimates', 'Analyst grades', 'Analyst price targets', 'Industry P/E median', 'Guidance', 'Industry HHI']);
+      'Analyst estimates', 'Analyst grades', 'Analyst price targets', 'Industry P/E median', 'Guidance', 'Industry HHI', 'Fundamental score']);
     expect(rows[1].text).toBe('quarter ended Sep 30 (53d ago)');
     expect(rows[8].text).toBe('earnings Nov 5 (17d ago)');
+  });
+  it('shows the date of a carried fundamental score and marks it stale beyond 4 days', () => {
+    const carried = mk({ fundamental_score_as_of: '2026-11-16',
+      data_staleness: [{ element: 'fundamental_score', as_of: '2026-11-16', age_days: 6, max_days: 4, reason: 'too_old' }] });
+    const row = dataAsOfRows(carried, NOW).find(r => r.label === 'Fundamental score');
+    expect(row).toEqual({ label: 'Fundamental score', text: 'Nov 16 (6d ago)', stale: true });
+    expect(stalenessNote(carried)).toContain('fundamental score 6d old (limit 4d)');
   });
   it('marks the element the pipeline cleared as stale', () => {
     const rows = dataAsOfRows(stock, NOW);

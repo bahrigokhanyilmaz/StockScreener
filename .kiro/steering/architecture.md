@@ -399,7 +399,7 @@ User rule: "I don't want any stale data. All data should be recent to inform inv
 
 **Why 30 days for earnings evidence:** the guidance penalty decays to zero on day 30 and Step 6 extracts guidance once per event, deferring beyond 12 calls a run. An event whose extraction is deferred needs its transcript or release for up to 30 days. In the 2026-11-20 output 9 earnings-titled articles for 4 stocks were 15-30 days old; none of the 30 events was older than 14 days. These articles are kept as `evidence_only` and never scored or shown.
 
-**Carry-forward audit (Step 7):** sentiment, competition and articles are not carried from LATEST (rewritten from Step 6 each run). `guidance_signal` is carried only while `guidance_is_current` (30 days from the event). The risk ledger is carried and now ages by article date (above). `estimates`, `shares_implied` and the other `CARRIED_LATEST_FIELDS` now travel with their as-of dates and Step 7 clears them past their maximum age ("Data Freshness: Market and Fundamental Data"); the carry rule itself is the next step.
+**Carry-forward audit (Step 7):** sentiment, competition and articles are not carried from LATEST (rewritten from Step 6 each run). `guidance_signal` is carried only while `guidance_is_current` (30 days from the event). The risk ledger is carried and ages by article date (above). Every other carried value is covered by "Data Freshness: Carried-Forward Values" below.
 
 **UI:** every article row shows its age and date ("3d ago (Nov 19)"; "undated" and "older than 14d" are labelled); the sentiment card caption shows the newest scored article's age and the as-of date, or "no fresh news (14d window): neutral"; with no article the list says so; the Comp tooltip shows `competition_as_of` and a fallback note.
 
@@ -441,7 +441,36 @@ User rule: "I don't want any stale data. All data should be recent to inform inv
 
 **Audit:** `audit_freshness` flags every stored element older than its limit, any element with data and no as-of date, and `price_stale`; `audit_industry_avg` flags INDUSTRY_AVG items older than 7 days. Rows written before the as-of fields existed are reported (MED) until the next pipeline run rewrites them.
 
-**Not done in this section (next step: carry-forward).** `_carry_forward_enrichment` and `backfill_from_latest` still copy a previous value when the current one is None, even when today's call succeeded and returned nothing; the copied value would then be dated by today's as-of. The gate bounds the age of anything carried (4 days) but the carry rule itself is unchanged.
+**Carry-forward:** see the next section.
+
+### Data Freshness: Carried-Forward Values
+
+Step 7 rewrites LATEST whole, so a stock whose fetch failed today, or that bypassed Steps 2-4 (GRACE), gets values copied from the previous LATEST (`_carry_forward_enrichment`, `backfill_from_latest`, `_carry_forward_guidance`). Single source: `freshness.CARRY_GROUPS`, `CARRY_EXEMPT`.
+
+Rules (each has a frozen-time test in `tests/test_carry_forward_freshness.py`):
+1. A group is copied only when none of its anchor fields has a value today. A group never mixes two fetch days (before: a missing `est_lt_growth` was filled from yesterday while `eps_ntm` came from today).
+2. Only while the stored as-of is within the group's maximum age. A stored value with no as-of date is not carried.
+3. Always with the stored as-of date. Before: when today's call succeeded and returned nothing, today's date was stamped beside yesterday's value.
+
+| Carried group | As-of carried | Max age | Reason |
+|---|---|---|---|
+| EDGAR (`eps_ttm`, `pe_ratio`, growth YoY and basis) | `period_end` | 180 days | same as the EDGAR rule |
+| FMP ratios (per-share inputs, P/FCF, P/S, D/E, quick ratio, margin, ICR) | `fmp_ratios_as_of` | 4 days | refreshed every run for tracked stocks (Step 3); 4 = Friday run valid through Tuesday |
+| Profile (`shares_implied`, `market_cap`) | `fmp_profile_as_of` | 4 days | `market_cap` was carried with no date |
+| Estimates snapshot and derived fields | `estimates_as_of` | 4 days | |
+| Grades, targets | `grades_as_of`, `targets_as_of` | 4 days | |
+| Industry P/E median | `pe_industry_as_of` | 4 days | |
+| Screening price | `screen_price_as_of` | 4 days | |
+| FMP annual growth | `growth_fy_period` | 400 days | existing rule |
+| `fundamental_score` | `fundamental_score_as_of` (day Step 4 computed it) | 4 days | built from the 4-day inputs above. Beyond 4 days the number is kept and flagged `fundamental_score_stale` (shown with its date, audited); it is not zeroed. Zeroing is a product decision, open |
+| `guidance_signal` | `event_date` | 30 days | penalty decays to 0 on day 30 |
+| Risk-flag ledger | `last_article_date` | 14 days | see News |
+| Sentiment, competition, ARTICLES | not carried | rewritten each run | |
+| Description, logo, website, sector, industry | exempt | none | descriptive; feed no filter or score |
+
+The Step 7 gate still runs after the carry and clears anything past its limit, so a value that gets through is at most the limit old. Alert-checker carries only TRACKING lifecycle fields (`first_tracked`, `mark_*`, `grace_start`, `last_passed`; dates of the user's tracking, not market data). Its `dropped_off` alert now states "data is stale" and lists `stale_failed` when the stock failed on stale data, instead of "no longer passes your value screen".
+
+UI: "Data as of" has a "Fundamental score" row; the API returns `data_staleness` for it. Audit: `audit_freshness` flags a stored `fundamental_score` older than 4 days or undated (element `fundamental_score` in `ELEMENTS`).
 
 ### Interest Coverage Ratio (D/E Override)
 

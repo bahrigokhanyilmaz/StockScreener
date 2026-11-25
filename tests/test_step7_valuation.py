@@ -211,9 +211,11 @@ def test_backfilled_stock_gets_enrichment_fields_from_latest(dynamodb_table, mon
         "eps_ttm": Decimal("5"), "eps_ntm": Decimal("10"), "fcf_per_share_fmp": Decimal("10"),
         "pe_industry_median": Decimal("30"), "analyst_actions": [{"firm": "Baird", "date": "2026-11-06"}],
         "analyst_seen": {"k": "2026-11-18"}, "estimate_thin": ["forward_pe"],
-        "shares_implied": Decimal("1000000")})
+        "shares_implied": Decimal("1000000"), "period_end": "2026-09-30", "estimates_as_of": "2026-11-20",
+        "fmp_ratios_as_of": "2026-11-20", "grades_as_of": "2026-11-20", "pe_industry_as_of": "2026-11-20",
+        "fmp_profile_as_of": "2026-11-20"})
     stock = {"symbol": "G"}
-    sc.backfill_from_latest([stock])
+    sc.backfill_from_latest([stock], TODAY)
     assert stock["eps_ttm"] == 5 and stock["pe_industry_median"] == 30
     assert stock["analyst_actions"][0]["firm"] == "Baird"
     assert stock["estimate_thin"] == ["forward_pe"]
@@ -245,8 +247,10 @@ def test_failed_fmp_fields_are_carried_forward_not_wiped(dynamodb_table, monkeyp
     from decimal import Decimal
     monkeypatch.setattr(sc, "dynamodb", boto3.resource("dynamodb", region_name="us-east-2"))
     dynamodb_table.put_item(Item={"PK": "STOCK#K", "SK": "LATEST", "analyst_recommendation": Decimal("2.0"),
-                                  "eps_ntm": Decimal("3.4"), "analyst_target_price": Decimal("77.5")})
+                                  "eps_ntm": Decimal("3.4"), "analyst_target_price": Decimal("77.5"),
+                                  "grades_as_of": "2026-11-20", "estimates_as_of": "2026-11-20",
+                                  "targets_as_of": "2026-11-20"})
     stock = {"symbol": "K", "fundamental_score": 50.0, "analyst_recommendation": None}
-    sc._carry_forward_enrichment(dynamodb_table, [stock])
+    sc._carry_forward_enrichment(dynamodb_table, [stock], TODAY)
     assert stock["analyst_recommendation"] == 2.0 and stock["eps_ntm"] == 3.4
     assert stock["analyst_target_price"] == 77.5

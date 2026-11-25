@@ -98,6 +98,8 @@ export interface Stock {
   screen_price_as_of?: string | null;
   pe_industry_as_of?: string | null;
   hhi_as_of?: string | null;
+  fundamental_score_as_of?: string | null;
+  fundamental_score_stale?: boolean | null;
   /** Elements the pipeline cleared at write time because they were older than their limit. */
   stale_elements?: StaleElement[] | null;
   stale_failed?: string[] | null;

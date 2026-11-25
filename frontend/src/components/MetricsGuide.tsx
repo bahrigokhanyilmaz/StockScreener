@@ -327,7 +327,8 @@ export default function MetricsGuide({ stock }: Props) {
         Data freshness: every value carries an as-of date (see "Data as of" on the Overview tab). Limits: price,
         FMP ratios, estimates, grades, targets and the industry P/E median 4 days; SEC financials 180 days after the
         quarter ended; guidance 30 days; industry HHI and averages 7 days; news 14 days. Older values are cleared, and a
-        filter that needs one fails.
+        filter that needs one fails. A value kept from the previous run keeps its own older date and is carried only inside
+        these limits; the fundamental score of a stock that skipped screening shows its date and is flagged after 4 days.
       </p>
       {/* Comparison Table */}
       {loading ? (

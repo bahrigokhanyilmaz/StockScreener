@@ -303,6 +303,7 @@ def test_grace_enriched_but_failed_stock_gets_recomputed_market_cap(sc7):
     sc7.put_item(Item={
         "PK": "STOCK#HLIO", "SK": "LATEST", "symbol": "HLIO",
         "market_cap": Decimal("1640280868"), "shares_implied": Decimal("34000000"),
+        "fmp_profile_as_of": "2026-11-06", "estimates_as_of": "2026-11-05",
         "estimates": {"fetched_at": "2026-11-05T22:05:00Z", "eps_fy1": Decimal("2.5"),
                       "eps_fy1_period_end": "2026-12-31"},
     })
@@ -310,7 +311,7 @@ def test_grace_enriched_but_failed_stock_gets_recomputed_market_cap(sc7):
                        "last_final_date": "2026-11-09", "fetched_at": "2026-11-09T22:05:00Z",
                        "bars": [{"d": "2026-11-09", "c": Decimal("49.48")}]})
     stocks = [{"symbol": "HLIO"}]  # bypassed Steps 2-4: no fundamental_score
-    score_calc.backfill_from_latest(stocks)
+    score_calc.backfill_from_latest(stocks, "2026-11-09")
     score_calc.backfill_price_history(
         stocks, "2026-11-09", now_utc=datetime(2026, 11, 9, 22, 30, tzinfo=timezone.utc))
     assert stocks[0]["market_cap"] == round(34_000_000.0 * 49.48)
@@ -325,10 +326,11 @@ def test_step7_carries_forward_shares_and_estimates_when_fetch_failed(sc7):
     """Step 7 put_item rewrites LATEST whole; a failed fetch must not drop stored values."""
     prev = est.build_estimates_snapshot(_ests(), {"target": 60.0, "count": 3, "window_days": 90},
                                         "2026-11-08T22:05:00Z")
-    _seed_latest(sc7, shares_implied=Decimal("34000000"), estimates=enrichment._to_ddb(prev))
+    _seed_latest(sc7, shares_implied=Decimal("34000000"), estimates=enrichment._to_ddb(prev),
+                 fmp_profile_as_of="2026-11-08", estimates_as_of="2026-11-08")
     stock = _scored(shares_implied=None,
                     estimates=est.build_estimates_snapshot([], {}, "2026-11-09T22:05:00Z"))
-    score_calc._carry_forward_enrichment(sc7, [stock])
+    score_calc._carry_forward_enrichment(sc7, [stock], "2026-11-09")
     score_calc.persist_to_dynamodb([stock], "2026-11-09")
     latest = _latest(sc7)
     assert latest["shares_implied"] == Decimal("34000000.0")

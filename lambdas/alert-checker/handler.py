@@ -129,18 +129,22 @@ def check_tracking_changes(scored_stocks: list, previous_status: dict, today: st
 
         elif not passes and prev and prev["tracking_status"] == "ACTIVE":
             # Dropped off — move to GRACE
+            stale_failed = list(stock.get("stale_failed") or [])
+            reason = (f"its {', '.join(stale_failed)} data is stale (older than the maximum age), "
+                      "so the screen cannot be evaluated" if stale_failed else "it no longer passes your value screen")
             alerts.append({
                 "type": "dropped_off",
                 "severity": "medium",
                 "symbol": symbol,
                 "company_name": stock.get("company_name", ""),
                 "message": (
-                    f"DROPPED: {symbol} no longer passes your value screen. "
+                    f"DROPPED: {symbol}: {reason}. "
                     f"Moving to {grace_days}-day grace period."
                 ),
                 "data": {
                     "investability_score": stock.get("investability_score"),
                     "previous_status": "ACTIVE",
+                    "stale_failed": stale_failed,
                 },
             })
             tracking_updates.append({

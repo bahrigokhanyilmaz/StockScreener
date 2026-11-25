@@ -27,6 +27,9 @@ GROWTH_PERIOD_MAX_AGE_DAYS = 400
 GUIDANCE_MAX_AGE_DAYS = 30        # same as the guidance penalty decay
 HHI_MAX_AGE_DAYS = 7              # industry HHI is recomputed daily: a long weekend plus one missed run
 INDUSTRY_AVG_MAX_AGE_DAYS = 7
+# fundamental_score is computed from the FMP, estimate and EDGAR inputs above; the 4-day limit
+# of the daily-refreshed ones applies to the score itself.
+FUNDAMENTAL_SCORE_MAX_AGE_DAYS = 4
 
 
 def parse_day(value):
@@ -139,12 +142,81 @@ ELEMENTS = {
         "as_of": lambda i: i.get("hhi_as_of"), "max_days": HHI_MAX_AGE_DAYS,
         "data": ("hhi_score",), "fields": (), "hard": False,
     },
+    # Not cleared: the score is a stored result, its date is the day Step 4 computed it.
+    "fundamental_score": {
+        "as_of": lambda i: i.get("fundamental_score_as_of"), "max_days": FUNDAMENTAL_SCORE_MAX_AGE_DAYS,
+        "data": ("fundamental_score",), "fields": (), "hard": False,
+    },
 }
 # The gate nulls these. Price is decided where the bars are read; guidance and HHI have their own
 # window logic (guidance_is_current, fresh_hhi_by_industry) and are only audited here.
 GATED = ("edgar", "fmp_ratios", "fmp_profile", "estimates", "growth_fy", "grades", "targets", "industry_pe")
 
 
+# Values Step 7 copies from the previous LATEST (LATEST is rewritten whole every run). A group is
+# copied only when none of its `anchor` fields has a value today, only while the stored as-of is at
+# most `max_days` old, and together with that stored as-of, so a value is never shown under a newer
+# date than the one it was fetched on and a group never mixes two fetch days.
+# `as_of` lists the stored date fields that travel with the values.
+CARRY_GROUPS = {
+    "edgar": {
+        "max_days": EDGAR_MAX_AGE_DAYS, "as_of": ("period_end",), "anchor": ("eps_ttm",),
+        "values": ("eps_ttm", "pe_ratio", "eps_growth_yoy", "revenue_growth_yoy",
+                   "eps_growth_basis", "revenue_growth_basis"),
+    },
+    "fmp_ratios": {
+        "max_days": FMP_MAX_AGE_DAYS, "as_of": ("fmp_ratios_as_of",),
+        "anchor": ("fcf_per_share_fmp", "revenue_per_share_fmp"),
+        "values": ("fcf_per_share_fmp", "revenue_per_share_fmp", "price_to_fcf", "price_to_sales",
+                   "pe_ratio_fmp", "debt_to_equity", "quick_ratio", "operating_margin",
+                   "interest_coverage_ratio"),
+    },
+    "fmp_profile": {
+        "max_days": FMP_MAX_AGE_DAYS, "as_of": ("fmp_profile_as_of",), "anchor": ("shares_implied",),
+        "values": ("shares_implied", "market_cap"),
+    },
+    "estimates": {
+        "max_days": FMP_MAX_AGE_DAYS, "as_of": ("estimates_as_of",),
+        "anchor": ("eps_ntm", "est_lt_growth", "est_lt_revenue_growth", "forward_pe", "peg_ratio"),
+        "values": ("eps_ntm", "eps_ntm_basis", "forward_pe", "est_lt_growth", "est_lt_revenue_growth",
+                   "estimate_thin", "analyst_count", "peg_ratio", "estimates"),
+    },
+    "grades": {
+        "max_days": FMP_MAX_AGE_DAYS, "as_of": ("grades_as_of",),
+        "anchor": ("analyst_recommendation", "analyst_grades"),
+        "values": ("analyst_recommendation", "analyst_firm_count", "analyst_grades", "analyst_actions",
+                   "grades_unmapped"),
+    },
+    "targets": {
+        "max_days": FMP_MAX_AGE_DAYS, "as_of": ("targets_as_of",),
+        "anchor": ("analyst_target_price", "analyst_targets"),
+        "values": ("analyst_target_price", "analyst_target_count", "analyst_targets",
+                   "analyst_target_changes", "target_price_upside"),
+    },
+    "industry_pe": {
+        "max_days": INDUSTRY_PE_MAX_AGE_DAYS, "as_of": ("pe_industry_as_of",),
+        "anchor": ("pe_industry_median",), "values": ("pe_industry_median",),
+    },
+    "screen_price": {
+        "max_days": PRICE_MAX_AGE_DAYS, "as_of": ("screen_price_as_of",), "anchor": ("screen_price",),
+        "values": ("screen_price", "screen_price_source"),
+    },
+    "growth_fy": {
+        "max_days": GROWTH_PERIOD_MAX_AGE_DAYS, "as_of": ("growth_fy_period",),
+        "anchor": ("eps_growth_fy", "revenue_growth_fy"),
+        "values": ("eps_growth_fy", "revenue_growth_fy", "growth_fy_period"),
+    },
+}
+# Copied from the previous LATEST with no age limit, each with the reason.
+CARRY_EXEMPT = {
+    "company_description": "Descriptive text; no number or date feeds a filter, score or alert.",
+    "logo": "Image URL; no number or date feeds a filter, score or alert.",
+    "weburl": "Company website URL; no number or date feeds a filter, score or alert.",
+    "sector": "Classification label, changes about once in years; feeds no filter or score.",
+    "industry": "Classification label, changes about once in years; feeds no filter or score.",
+    "fundamental_score": "Carried with its own fundamental_score_as_of and flagged stale after 4 days.",
+    "pe_industry_q1": "Legacy name of pe_industry_median, renamed before carrying; the group rules apply.",
+}
 def _has_data(item, names):
     return any(item.get(n) is not None for n in names)
 

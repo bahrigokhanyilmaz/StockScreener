@@ -15,6 +15,7 @@ export const ELEMENT_LABELS: Record<string, string> = {
   industry_pe: 'industry P/E median',
   guidance: 'guidance',
   hhi: 'industry HHI',
+  fundamental_score: 'fundamental score',
 };
 
 function dayMs(value: string | null | undefined): number | null {
@@ -99,5 +100,6 @@ export function dataAsOfRows(stock: Stock, nowMs: number): AsOfRow[] {
     row('Industry P/E median', 'industry_pe', asOfText(stock.pe_industry_as_of, nowMs)),
     row('Guidance', 'guidance', guidanceDate ? `earnings ${asOfText(guidanceDate, nowMs)}` : 'none in the last 30 days'),
     row('Industry HHI', 'hhi', asOfText(stock.hhi_as_of, nowMs)),
+    row('Fundamental score', 'fundamental_score', asOfText(stock.fundamental_score_as_of, nowMs)),
   ];
 }

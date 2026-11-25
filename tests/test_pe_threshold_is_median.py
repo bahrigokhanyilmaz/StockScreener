@@ -66,12 +66,13 @@ def test_legacy_latest_with_old_field_name_is_read_as_median(dynamodb_table, mon
     monkeypatch.setattr(sc, "dynamodb", boto3.resource("dynamodb", region_name="us-east-2"))
     monkeypatch.setenv("DATA_TABLE_NAME", "stock-screener-data")
     dynamodb_table.put_item(Item={"PK": "STOCK#OLD", "SK": "LATEST", "fundamental_score": Decimal("55"),
-                                  "pe_industry_q1": Decimal("30")})
+                                  "pe_industry_q1": Decimal("30"),
+                                  "pe_industry_as_of": "2026-11-20"})
     stock = {"symbol": "OLD"}
-    sc.backfill_from_latest([stock])
+    sc.backfill_from_latest([stock], "2026-11-20")
     assert stock["pe_industry_median"] == 30
     assert "pe_industry_q1" not in stock
     # carry-forward path (stock already has a fundamental_score, so no backfill)
     carried = {"symbol": "OLD", "fundamental_score": 70.0}
-    sc.backfill_from_latest([carried])
+    sc.backfill_from_latest([carried], "2026-11-20")
     assert carried["pe_industry_median"] == 30 and "pe_industry_q1" not in carried
