@@ -34,6 +34,15 @@ ENUM_FIELDS = {
 }
 BOOL_FIELD = "one_time_or_pull_forward_flag"
 EVIDENCE_FIELDS = tuple(ENUM_FIELDS) + (BOOL_FIELD,)
+# (field, value) pairs that carry guidance-penalty points; must equal score-calculator/guidance_penalty.POINTS
+# (tests/test_guidance.py compares them).
+PENALTY_COMPONENTS = (
+    ("guidance_vs_prior", "lowered"),
+    ("guidance_vs_consensus", "below"),
+    ("margin_outlook", "down"),
+    ("demand_outlook", "down"),
+    (BOOL_FIELD, True),
+)
 MAX_ANALYST_ACTIONS = 8
 MAX_QUOTES = 3
 QUOTE_CHARS = 160
@@ -132,7 +141,15 @@ def parse_guidance_response(text: str):
                                                    for x in (quotes if isinstance(quotes, list) else []))
                                        if q][:MAX_QUOTES]
     parsed["evidence_fields_present"] = present
-    parsed["verdict"] = raw.get("verdict") if raw.get("verdict") in VERDICTS else "neutral"
+    # The verdict follows the evidence-gated components, not the model's free-text verdict (HLIO:
+    # consensus "below" + margin "down" came back with verdict "neutral" on two runs). Any penalty
+    # component -> negative; none -> never negative. The model's own verdict is kept as model_verdict.
+    model_verdict = raw.get("verdict") if raw.get("verdict") in VERDICTS else "neutral"
+    parsed["model_verdict"] = model_verdict
+    if any(parsed.get(name) == value for name, value in PENALTY_COMPONENTS):
+        parsed["verdict"] = "negative"
+    else:
+        parsed["verdict"] = "neutral" if model_verdict == "negative" else model_verdict
 
     confidence = raw.get("confidence")
     ok = isinstance(confidence, (int, float)) and not isinstance(confidence, bool) and math.isfinite(confidence)

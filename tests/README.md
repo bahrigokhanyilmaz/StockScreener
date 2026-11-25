@@ -45,6 +45,7 @@ Frontend only: `cd frontend && npm test` (Vitest, `frontend/src/__tests__/`: `ut
 | `test_carry_forward_freshness.py` | Round 3 C-carry (time frozen at 2026-11-22): per-group carry limits (4/180/400 days), stored date travels with the value, no top-up of a partly filled group, undated values not carried, `market_cap`/`shares_implied` need `fmp_profile_as_of`, `fundamental_score_as_of` and stale flag, guidance 30 days, every carried field has a limit or a written exemption, audit of `fundamental_score`, alert-checker stale-drop message |
 | `test_news_fetcher_budget.py` | Step 5 handler: HLIO end to end, n=50, 45-call cap, start-to-start pacing, 420 s budget, remaining-time guard, UTC timestamps |
 | `test_guidance.py` | Guidance parser (fences, invalid JSON, NaN, enum + evidence gating), input builder (real HLIO transcript), idempotency, cap/priority, fake-Bedrock extraction, handler wiring |
+| `test_guidance.py` (verdict section) | Verdict derived from penalty components (HLIO neutral-verdict regression), `model_verdict` kept, never negative without a component |
 | `test_guidance_penalty.py` | Component points, cap 15, confidence, 30-day decay, verdict gating, score stays in [0,100], no bonus |
 | `test_guidance_persistence.py` | LATEST/SCORE# persistence, carry-forward regression, Decimal round trip, item size, tracking fields, unscored snippet, API + fetcher pass-through |
 | `test_article_storage.py` | Newest-10 relevant-first article storage; score still uses all articles |

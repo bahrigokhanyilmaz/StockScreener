@@ -264,3 +264,48 @@ def test_handler_attaches_signal_only_to_new_events_and_respects_cap(monkeypatch
     assert by["HLIO"]["guidance_signal"]["verdict"] == "negative"
     assert "guidance_signal" not in by["CALM"]
     assert len(fake.calls) == 1                       # guidance only; per-article analysis was stubbed
+# --- Verdict follows the evidence-gated components, not the model's free-text verdict ---
+# Regression: HLIO dry run on 2026-11-25 (2 runs): the model returned guidance_vs_consensus=below and
+# margin_outlook=down with verdict=neutral, so guidance_penalty (verdict == "negative") charged 0.
+def _reply(**over):
+    return json.dumps({**HLIO_REPLY, "one_time_or_pull_forward_flag": False,
+                       "evidence_fields_present": ["guidance_vs_consensus", "margin_outlook"],
+                       "verdict": "neutral", "confidence": 0.75, **over})
+@pytest.mark.regression
+def test_hlio_neutral_model_verdict_with_penalty_components_becomes_negative():
+    parsed = g.parse_guidance_response(_reply())
+    assert parsed["verdict"] == "negative"
+    assert parsed["model_verdict"] == "neutral"
+@pytest.mark.regression
+def test_hlio_neutral_verdict_penalty_from_dry_run_decays_to_zero():
+    sys.path.insert(0, os.path.join(LAMBDAS_DIR, "score-calculator"))
+    import guidance_penalty as gp
+    sig = {**g.parse_guidance_response(_reply()), "event_date": "2026-11-05"}
+    assert gp.guidance_penalty(sig, "2026-11-22")[0] == pytest.approx(-2.925, abs=0.006)   # 9 x 0.75 x (1 - 17/30)
+    assert gp.guidance_penalty(sig, "2026-12-05")[0] == 0
+@pytest.mark.unit
+@pytest.mark.parametrize("fields,present", [
+    ({"guidance_vs_prior": "lowered"}, "guidance_vs_prior"),
+    ({"demand_outlook": "down"}, "demand_outlook"),
+    ({"one_time_or_pull_forward_flag": True}, "one_time_or_pull_forward_flag"),
+])
+def test_each_penalty_component_makes_verdict_negative(fields, present):
+    reply = json.dumps({"evidence_fields_present": [present], "verdict": "positive", "confidence": 0.5, **fields})
+    parsed = g.parse_guidance_response(reply)
+    assert parsed["verdict"] == "negative" and parsed["model_verdict"] == "positive"
+@pytest.mark.unit
+@pytest.mark.parametrize("model_verdict,expected", [("positive", "positive"), ("neutral", "neutral"),
+                                                    ("negative", "neutral")])
+def test_no_penalty_component_is_never_negative(model_verdict, expected):
+    reply = json.dumps({
+        "guidance_vs_prior": "raised", "guidance_vs_consensus": "in_line", "margin_outlook": "up",
+        "demand_outlook": "flat", "one_time_or_pull_forward_flag": False,
+        "evidence_fields_present": ["guidance_vs_prior", "guidance_vs_consensus", "margin_outlook", "demand_outlook"],
+        "verdict": model_verdict, "confidence": 0.9})
+    parsed = g.parse_guidance_response(reply)
+    assert parsed["verdict"] == expected and parsed["model_verdict"] == model_verdict
+@pytest.mark.unit
+def test_penalty_components_match_score_calculator_points():
+    sys.path.insert(0, os.path.join(LAMBDAS_DIR, "score-calculator"))
+    import guidance_penalty as gp
+    assert set(g.PENALTY_COMPONENTS) == {(n, v) for n, v, _ in gp.POINTS}
