@@ -47,7 +47,7 @@ from market_time import (
 )
 from guidance_penalty import guidance_is_current, guidance_penalty
 from freshness import (
-    CARRY_GROUPS, ELEMENTS, FUNDAMENTAL_SCORE_MAX_AGE_DAYS, PRICE_MAX_AGE_DAYS, age_days, apply_stale_gate,
+    CARRY_GROUPS, ELEMENTS, PRICE_MAX_AGE_DAYS, age_days, apply_stale_gate,
     is_fresh as date_is_fresh,
 )
 from news_text import NEWS_MAX_AGE_DAYS, is_fresh, published_utc
@@ -695,6 +695,18 @@ def calculate_penalty_from_ledger(ledger: list, today: str) -> tuple[float, list
     return total_penalty, applied
 
 
+def reset_revenue_accel_flag_on_missing_input(stock: dict) -> None:
+    """
+    `revenue_accel_underpriced` was computed in Step 3 from forward revenue growth, trailing
+    revenue growth and P/S. When Step 7's freshness gate or valuation recompute has since set any
+    of them to None, the stored flag rests on a value that is gone: it becomes False, so the +5
+    bonus never rests on missing or stale data.
+    """
+    if stock.get("revenue_accel_underpriced") and any(
+            stock.get(k) is None for k in ("est_lt_revenue_growth", "revenue_growth_yoy", "price_to_sales")):
+        stock["revenue_accel_underpriced"] = False
+
+
 def calculate_investability_score(stock: dict, existing_ledger: list, today: str) -> dict:
     """
     Calculate the final Investability Score for a single stock.
@@ -715,8 +727,21 @@ def calculate_investability_score(stock: dict, existing_ledger: list, today: str
     - Max possible (before penalties): (0.6 × 100) + (0.25 × 100) + (0.15 × 100) = 100
     - Neutral sentiment, perfect fundamentals, avg competition: (0.6 × 100) + (0.25 × 50) + (0.15 × 50) = 80
     - Min possible: 0
+    A stock whose fundamental_score is None gets investability_score None (not computable).
     """
-    fundamental_score = stock.get("fundamental_score", 0.0)
+    fundamental_score = stock.get("fundamental_score")
+    if fundamental_score is None:
+        # Step 4 could not compute the score today (an input is missing or stale). No number is
+        # carried from an earlier day, and a missing score is not a score of 0: the investability
+        # is not computable, stored as absent and shown as such.
+        return {
+            **stock,
+            "investability_score": None,
+            "risk_ledger": build_risk_flag_ledger(
+                (stock.get("sentiment") or {}).get("risk_flags_with_dates")
+                or (stock.get("sentiment") or {}).get("risk_flags", []), existing_ledger, today),
+            "score_breakdown": {"not_computable": "fundamental_score"},
+        }
     sentiment_data = stock.get("sentiment", {})
     sentiment_score = sentiment_data.get("sentiment_score", 0.0)
     sentiment_confidence = sentiment_data.get("confidence", 0.0)
@@ -1047,7 +1072,6 @@ def persist_to_dynamodb(scored_stocks: list, today: str):
                 "investability_score": stock.get("investability_score"),
                 "fundamental_score": stock.get("fundamental_score"),
                 "fundamental_score_as_of": stock.get("fundamental_score_as_of"),
-                "fundamental_score_stale": stock.get("fundamental_score_stale"),
                 "sentiment_score": stock.get("sentiment", {}).get("sentiment_score"),
                 "sentiment_confidence": stock.get("sentiment", {}).get("confidence"),
                 "sentiment_as_of": stock.get("sentiment", {}).get("as_of"),
@@ -1133,7 +1157,6 @@ def persist_to_dynamodb(scored_stocks: list, today: str):
                 "investability_score": stock.get("investability_score"),
                 "fundamental_score": stock.get("fundamental_score"),
                 "fundamental_score_as_of": stock.get("fundamental_score_as_of"),
-                "fundamental_score_stale": stock.get("fundamental_score_stale"),
                 "sentiment_score": stock.get("sentiment", {}).get("sentiment_score"),
                 "price": stock.get("price"),
                 "price_as_of": stock.get("price_as_of"),
@@ -1356,7 +1379,7 @@ def compute_portfolio_signals(scored_stocks: list, today: str):
 # Everything a bypassing stock needs from LATEST. Step 7 rewrites LATEST whole, so any
 # field missing here would be erased for stocks that skipped Steps 2-4.
 BACKFILL_PROJECTION = ", ".join(dict.fromkeys((
-    "fundamental_score", "pe_ratio", "peg_ratio", "price_to_fcf", "debt_to_equity", "quick_ratio",
+    "pe_ratio", "peg_ratio", "price_to_fcf", "debt_to_equity", "quick_ratio",
     "operating_margin", "revenue_growth_yoy", "eps_growth_yoy", "est_lt_growth",
     "est_lt_revenue_growth", "forward_pe", "interest_coverage_ratio", "analyst_recommendation",
     "target_price_upside", "analyst_target_price", "market_cap", "company_description", "logo",
@@ -1376,46 +1399,44 @@ def _group_has_value_today(name: str, stock: dict) -> bool:
     return name == "estimates" and has_estimate_data(stock.get("estimates"))
 def backfill_from_latest(stocks: list, today: str = None):
     """
-    For tracked stocks that bypassed Steps 2-4 (came directly from news→sentiment), backfill
-    fundamental_score and the descriptive fields from their existing DynamoDB LATEST item, then
-    carry the dated groups (_carry_forward_enrichment). `fundamental_score_as_of` is the day Step 4
-    computed the score: today for a fresh score, the stored date for a carried one (None when the
-    stored row has no date); `fundamental_score_stale` is True beyond FUNDAMENTAL_SCORE_MAX_AGE_DAYS.
+    For tracked stocks that bypassed Steps 2-4 (came directly from news -> sentiment), backfill
+    the descriptive fields from their existing DynamoDB LATEST item, then carry the dated groups
+    (_carry_forward_enrichment). `fundamental_score` is never read from LATEST: Step 4 computes
+    it for every tracked stock every run, and a stock without one today has None (its
+    investability is not computable). A stock is read from LATEST when it did not come through the
+    Step 4 passer list (`passes_screen` is not True).
     """
     today = today or eastern_today()
     table_name = os.environ.get("DATA_TABLE_NAME", "")
     if table_name:
         _table = dynamodb.Table(table_name)
         for stock in stocks:
-            if stock.get("fundamental_score") is None:
+            if stock.get("passes_screen") is not True:
                 symbol = stock.get("symbol", "")
                 try:
                     resp = _table.get_item(
                         Key={"PK": f"STOCK#{symbol}", "SK": "LATEST"},
-                        ProjectionExpression=", ".join(dict.fromkeys(
-                            ("fundamental_score", "fundamental_score_as_of", *BACKFILL_PROJECTION.split(", ")))),
+                        ProjectionExpression=BACKFILL_PROJECTION,
                     )
                     existing = resp.get("Item", {})
                     if existing:
                         for key, val in existing.items():
-                            if key in ("PK", "SK") or key in _GROUP_FIELDS or key in _LEGACY_FIELDS or stock.get(key) is not None:
+                            if (key in ("PK", "SK") or key in _GROUP_FIELDS or key in _LEGACY_FIELDS
+                                    or stock.get(key) is not None):
                                 continue  # dated groups are carried by _carry_forward_enrichment
                             if isinstance(val, (dict, list)):
                                 stock[key] = _from_decimal(val)  # nested Decimals break the Lambda JSON response
                             else:
                                 stock[key] = float(val) if isinstance(val, (int, float)) or (hasattr(val, 'is_finite') and val.is_finite()) else val
-                        if stock.get("fundamental_score") is not None:
-                            stock["fundamental_score_as_of"] = existing.get("fundamental_score_as_of")
-                        print(f"    Backfilled {symbol} from DynamoDB (fundamental_score={existing.get('fundamental_score')})")
+                        print(f"    Backfilled {symbol} from DynamoDB")
                 except Exception as e:
                     print(f"    Warning: Could not backfill {symbol}: {e}")
         _carry_forward_enrichment(_table, stocks, today)
     for stock in stocks:
-        if stock.get("fundamental_score") is None:
-            continue
-        stock.setdefault("fundamental_score_as_of", today)
-        stock["fundamental_score_stale"] = not date_is_fresh(
-            stock["fundamental_score_as_of"], FUNDAMENTAL_SCORE_MAX_AGE_DAYS, today)
+        if stock.get("fundamental_score") is not None:
+            stock.setdefault("fundamental_score_as_of", today)
+
+
 def _carry_forward_enrichment(table, stocks: list, today: str = None):
     """
     LATEST is rewritten whole each run, so a stock whose FMP calls failed today (no
@@ -1534,12 +1555,17 @@ def handler(event, context):
     # Stale inputs become None (and fail the hard filters they feed) before anything is priced
     for stock in stocks:
         apply_freshness_gate(stock, today)
+        if stock.get("stale_failed"):
+            stock["fundamental_score"] = None   # an input of the score was stale: not computable
     # Backfill 30-day price history from FMP (for trend detection). This sets the
     # canonical price, so everything price-dependent is computed after it.
     backfill_price_history(stocks, today)
     # Re-price valuation on the canonical price and re-check the price-dependent hard filters
     for stock in stocks:
         recompute_valuation_fields(stock)
+        if stock.get("price_stale"):
+            stock["fundamental_score"] = None   # P/E, PEG and P/FCF were cleared with the price
+        reset_revenue_accel_flag_on_missing_input(stock)
     if os.environ.get("DATA_TABLE_NAME"):
         _table = dynamodb.Table(os.environ["DATA_TABLE_NAME"])
         stamp_first_seen(_table, stocks, today)
@@ -1550,11 +1576,13 @@ def handler(event, context):
         symbol = stock.get("symbol", "")
         existing_ledger = existing_ledgers.get(symbol, [])
         scored.append(calculate_investability_score(stock, existing_ledger, today))
-    scored.sort(key=lambda s: s["investability_score"], reverse=True)
+    # A stock with no computable score (None) sorts last and is in no category
+    scored.sort(key=lambda s: -1 if s["investability_score"] is None else s["investability_score"], reverse=True)
+    computable = [s for s in scored if s["investability_score"] is not None]
     # Categorize
-    highly_investable = [s for s in scored if s["investability_score"] >= 70]
-    moderately_investable = [s for s in scored if 40 <= s["investability_score"] < 70]
-    low_investability = [s for s in scored if s["investability_score"] < 40]
+    highly_investable = [s for s in computable if s["investability_score"] >= 70]
+    moderately_investable = [s for s in computable if 40 <= s["investability_score"] < 70]
+    low_investability = [s for s in computable if s["investability_score"] < 40]
     # Advisory price-vs-news divergence flag (reads the bars just stored)
     if os.environ.get("DATA_TABLE_NAME"):
         attach_news_price_divergence(scored, dynamodb.Table(os.environ["DATA_TABLE_NAME"]))
@@ -1567,7 +1595,7 @@ def handler(event, context):
     # Log top results
     for s in scored[:5]:
         print(f"  {s['symbol']}: investability={s['investability_score']}, "
-              f"fundamental={s.get('fundamental_score', 0)}, "
+              f"fundamental={s.get('fundamental_score')}, "
               f"sentiment={s.get('sentiment', {}).get('sentiment_score', 'N/A')}")
 
     end_time = datetime.now(timezone.utc)
@@ -1581,6 +1609,8 @@ def handler(event, context):
         },
         "metadata": {
             "total_scored": len(scored),
+            "not_computable_count": len(scored) - len(computable),
+            "not_computable": [s["symbol"] for s in scored if s["investability_score"] is None],
             "highly_investable_count": len(highly_investable),
             "moderately_investable_count": len(moderately_investable),
             "low_investability_count": len(low_investability),

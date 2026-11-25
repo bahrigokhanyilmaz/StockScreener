@@ -211,3 +211,88 @@ def test_balance_sheet_is_never_filled_from_the_prior_quarter(provider, frames_d
     }
     frames = provider._fetch_all_frames()
     assert frames["stockholders_equity"] == {1: 500}   # base: {1: 500, 2: 70}, a quarter older than the TTM
+
+
+# ---------- free cash flow: a missing capex is not zero (round 4, item 3) ----------
+OCF_TAG = "NetCashProvidedByUsedInOperatingActivities"
+CAPEX_TAG = "PaymentsToAcquirePropertyPlantAndEquipment"
+
+
+def _ytd_facts(tag, ytd_now, ytd_prior, annual):
+    return {tag: {"units": {"USD": [
+        _e("10-Q", "2026-01-01", "2026-09-30", ytd_now), _e("10-Q", "2025-01-01", "2025-09-30", ytd_prior),
+        _e("10-K", "2025-01-01", "2025-12-31", annual)]}}}
+
+
+def _backfill_fcf(monkeypatch, requests_mock, us_gaap):
+    monkeypatch.setattr(ep, "_today", lambda: date(2026, 11, 22), raising=False)
+    monkeypatch.setattr(ep.time, "sleep", lambda s: None)
+    us_gaap = dict(us_gaap)
+    us_gaap["NetIncomeLoss"] = {"units": {"USD": [_e("10-Q", "2026-01-01", "2026-09-30", 63)]}}
+    us_gaap["CommonStockSharesOutstanding"] = {"units": {"shares": [{"end": "2026-09-30", "val": 100}]}}
+    prov = ep.EdgarProvider()
+    prov._ticker_to_cik = {"AAA": 21}
+    prov._latest_ends = {21: "2026-09-30"}
+    requests_mock.get(re.compile(r"https://data.sec.gov/api/xbrl/companyfacts/CIK\d+\.json"),
+                      json={"facts": {"us-gaap": us_gaap}})
+    stock = _stock("AAA", 0.5)
+    stock.fcf_per_share = None
+    prov._backfill_missing_from_companyfacts([stock])
+    return stock
+
+
+@pytest.mark.regression
+def test_companyfacts_ocf_without_a_capex_tag_leaves_fcf_none(monkeypatch, requests_mock):
+    # OCF TTM = 100 + 80 - 60 = 120. No capex tag: old code returned 120 / 100 = 1.2 (overstated).
+    stock = _backfill_fcf(monkeypatch, requests_mock, _ytd_facts(OCF_TAG, 80, 60, 100))
+    assert stock.fcf_per_share is None
+
+
+@pytest.mark.regression
+def test_companyfacts_reported_zero_capex_is_a_real_zero(monkeypatch, requests_mock):
+    facts = {**_ytd_facts(OCF_TAG, 80, 60, 100), **_ytd_facts(CAPEX_TAG, 0, 0, 0)}
+    stock = _backfill_fcf(monkeypatch, requests_mock, facts)
+    assert stock.fcf_per_share == pytest.approx(1.2)
+
+
+def test_companyfacts_positive_capex_is_subtracted(monkeypatch, requests_mock):
+    facts = {**_ytd_facts(OCF_TAG, 80, 60, 100), **_ytd_facts(CAPEX_TAG, 30, 20, 40)}   # capex TTM = 50
+    stock = _backfill_fcf(monkeypatch, requests_mock, facts)
+    assert stock.fcf_per_share == pytest.approx((120 - 50) / 100)
+
+
+def test_companyfacts_zero_ocf_is_a_value_not_a_gap(monkeypatch, requests_mock):
+    facts = {**_ytd_facts(OCF_TAG, 0, 0, 0), **_ytd_facts(CAPEX_TAG, 30, 20, 40)}       # OCF TTM 0, capex 50
+    stock = _backfill_fcf(monkeypatch, requests_mock, facts)
+    assert stock.fcf_per_share == pytest.approx(-0.5)
+
+
+def _frames_fcf(monkeypatch, ocf, capex, shares=100):
+    prov = ep.EdgarProvider()
+    prov._ticker_to_cik = {"AAA": 31}
+    prov._cik_to_company = {31: "Aaa Inc"}
+    frames = {"net_income": {31: 50}, "stockholders_equity": {31: 500}, "shares_outstanding": {31: shares},
+              "operating_cash_flow": {31: ocf} if ocf is not None else {},
+              "capex": {31: capex} if capex is not None else {}}
+    monkeypatch.setattr(prov, "_load_ticker_mapping", lambda: None)
+    monkeypatch.setattr(prov, "_fetch_all_frames", lambda: frames)
+    monkeypatch.setattr(prov, "_backfill_missing_from_companyfacts", lambda results: results)
+    monkeypatch.setattr(prov, "_apply_period_end", lambda results: results)
+    return prov.get_fundamentals_batch(["AAA"])[0]
+
+
+@pytest.mark.regression
+def test_frames_ocf_without_a_capex_row_leaves_fcf_none(monkeypatch):
+    assert _frames_fcf(monkeypatch, ocf=200, capex=None).fcf_per_share is None   # old code: 2.0
+
+
+def test_frames_capex_row_of_zero_is_a_real_zero(monkeypatch):
+    assert _frames_fcf(monkeypatch, ocf=200, capex=0).fcf_per_share == pytest.approx(2.0)
+
+
+def test_frames_positive_capex_is_subtracted(monkeypatch):
+    assert _frames_fcf(monkeypatch, ocf=200, capex=50).fcf_per_share == pytest.approx(1.5)
+
+
+def test_frames_zero_ocf_is_a_value_not_a_gap(monkeypatch):
+    assert _frames_fcf(monkeypatch, ocf=0, capex=50).fcf_per_share == pytest.approx(-0.5)   # old code: None

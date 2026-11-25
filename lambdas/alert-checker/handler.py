@@ -104,7 +104,7 @@ def check_tracking_changes(scored_stocks: list, previous_status: dict, today: st
                 "company_name": stock.get("company_name", ""),
                 "message": (
                     f"NEW: {symbol} ({stock.get('company_name', '')}) now passes your value screen. "
-                    f"Score: {stock.get('investability_score', 0):.1f}"
+                    f"Score: {_score_text(stock.get('investability_score'))}"
                 ),
                 "data": {
                     "investability_score": stock.get("investability_score"),
@@ -384,11 +384,18 @@ def check_analyst_alerts(stocks: list, today: str) -> list:
     return alerts
 
 
+def _score_text(score) -> str:
+    """One decimal, or a plain label when the investability is not computable (None)."""
+    return "not computable" if score is None else f"{score:.1f}"
+
+
 def check_low_investability_alerts(stocks: list) -> list:
     """Alert when a passing stock has low investability (sentiment drag)."""
     alerts = []
     for stock in stocks:
-        score = stock.get("investability_score", 0)
+        score = stock.get("investability_score")
+        if score is None:
+            continue   # not computable (fundamental_score missing today): no score, no warning
         if stock.get("passes_screen") and score < 40:
             alerts.append({
                 "type": "investability_warning",

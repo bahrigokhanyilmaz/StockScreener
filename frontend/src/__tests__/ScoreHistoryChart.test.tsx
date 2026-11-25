@@ -43,4 +43,13 @@ describe('ScoreHistoryChart render', () => {
     const labels = html.match(/<div class="history-labels">(.*?)<\/div>/)![1];
     expect(labels.match(/<span>/g)).toHaveLength(3);
   });
+  it('draws a day with no computable score as a gap (no fill), not as a low bar', () => {
+    const history = series(5);
+    history[2] = { ...history[2], investability_score: null };
+    const html = renderToString(<ScoreHistoryChart history={history} initialRange="All" />);
+    const tags = rects(html);
+    expect(tags).toHaveLength(5);
+    expect(tags.filter((t) => t.includes('fill="none"'))).toHaveLength(1);
+    expect(html).toContain(`${history[2].date}: not computable`);
+  });
 });

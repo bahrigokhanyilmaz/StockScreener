@@ -99,7 +99,8 @@ export interface Stock {
   pe_industry_as_of?: string | null;
   hhi_as_of?: string | null;
   fundamental_score_as_of?: string | null;
-  fundamental_score_stale?: boolean | null;
+  /** True when Step 7 stored no investability (the fundamental score could not be computed today). */
+  score_not_computable?: boolean;
   /** Elements the pipeline cleared at write time because they were older than their limit. */
   stale_elements?: StaleElement[] | null;
   stale_failed?: string[] | null;

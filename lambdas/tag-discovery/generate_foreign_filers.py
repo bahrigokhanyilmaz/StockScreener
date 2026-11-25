@@ -243,10 +243,13 @@ def fetch_stock_fundamentals(symbol: str, cik: int, company_name: str,
                or compute_ttm(facts, "RevenueFromContractWithCustomerIncludingAssessedTax", ifrs_tag="Revenue"))
     operating_income = (compute_ttm(facts, "OperatingIncomeLoss", ifrs_tag="ProfitLossFromOperatingActivities")
                        or compute_ttm(facts, "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest", ifrs_tag="ProfitLossFromOperatingActivities"))
-    ocf = (compute_ttm(facts, "NetCashProvidedByUsedInOperatingActivities", ifrs_tag="CashFlowsFromUsedInOperatingActivities")
-           or compute_ttm(facts, "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations", ifrs_tag="CashFlowsFromUsedInOperatingActivities"))
-    capex = (compute_ttm(facts, "PaymentsToAcquirePropertyPlantAndEquipment", ifrs_tag="PurchaseOfPropertyPlantAndEquipment")
-             or compute_ttm(facts, "PaymentsToAcquireProductiveAssets", ifrs_tag="PurchaseOfPropertyPlantAndEquipment"))
+    # First tag that reports a value; a reported 0 counts (a falsy 0 must not fall through to None)
+    ocf = compute_ttm(facts, "NetCashProvidedByUsedInOperatingActivities", ifrs_tag="CashFlowsFromUsedInOperatingActivities")
+    if ocf is None:
+        ocf = compute_ttm(facts, "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations", ifrs_tag="CashFlowsFromUsedInOperatingActivities")
+    capex = compute_ttm(facts, "PaymentsToAcquirePropertyPlantAndEquipment", ifrs_tag="PurchaseOfPropertyPlantAndEquipment")
+    if capex is None:
+        capex = compute_ttm(facts, "PaymentsToAcquireProductiveAssets", ifrs_tag="PurchaseOfPropertyPlantAndEquipment")
     interest_exp = (compute_ttm(facts, "InterestExpense", ifrs_tag="InterestExpense")
                    or compute_ttm(facts, "InterestAndDebtExpense", ifrs_tag="InterestExpense"))
 
@@ -268,7 +271,8 @@ def fetch_stock_fundamentals(symbol: str, cik: int, company_name: str,
     debt_to_equity = noncurrent_liab / equity if noncurrent_liab is not None and equity and equity > 0 else None
     quick_ratio = ((assets_current or 0) - (inventory or 0)) / liabilities_current if assets_current and liabilities_current and liabilities_current > 0 else None
     operating_margin = operating_income / revenue if operating_income and revenue and revenue > 0 else None
-    fcf_per_share = (ocf - (capex or 0)) / shares if ocf is not None and shares > 0 else None
+    # A missing capex is not zero: no capex means no FCF (Missing Data = FAIL)
+    fcf_per_share = (ocf - capex) / shares if ocf is not None and capex is not None and shares > 0 else None
     interest_coverage = operating_income / interest_exp if operating_income and interest_exp and interest_exp > 0 else None
     revenue_per_share = revenue / shares if revenue and shares > 0 else None
 
@@ -276,7 +280,7 @@ def fetch_stock_fundamentals(symbol: str, cik: int, company_name: str,
         "symbol": symbol,
         "company_name": company_name,
         "eps": round(eps, 4) if eps else None,
-        "fcf_per_share": round(fcf_per_share, 4) if fcf_per_share else None,
+        "fcf_per_share": round(fcf_per_share, 4) if fcf_per_share is not None else None,
         "debt_to_equity": round(debt_to_equity, 4) if debt_to_equity is not None else None,
         "quick_ratio": round(quick_ratio, 4) if quick_ratio is not None else None,
         "operating_margin": round(operating_margin, 4) if operating_margin is not None else None,

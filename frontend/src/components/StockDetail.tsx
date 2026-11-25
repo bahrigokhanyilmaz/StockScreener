@@ -10,6 +10,7 @@ import { dataAsOfRows, stalenessNote } from '../utils/freshness.ts';
 import { daysSince, divergenceMessage, guidanceLines, isArticleScored, isNegativeGuidance } from '../utils/signals.ts';
 import { NO_FRESH_NEWS_TEXT, articleAgeLabel, newsAsOfLabel, parseArticleTime } from '../utils/news.ts';
 import MetricsGuide from './MetricsGuide.tsx';
+import { NOT_COMPUTABLE_TEXT } from '../utils/score.ts';
 
 /**
  * StockDetail Component
@@ -129,8 +130,10 @@ export default function StockDetail({ ticker, onClose }: Props) {
 
           {/* Score Cards */}
           <div className="score-section">
-            <ScoreCard label="Investability" value={stock.investability_score} max={100} color={scoreColor(stock.investability_score)} />
-            <ScoreCard label="Fundamental" value={stock.fundamental_score} max={100} color="#3b82f6" />
+            <ScoreCard label="Investability" value={stock.investability_score} max={100} color={scoreColor(stock.investability_score)}
+              caption={stock.investability_score == null ? NOT_COMPUTABLE_TEXT : undefined} />
+            <ScoreCard label="Fundamental" value={stock.fundamental_score} max={100} color="#3b82f6"
+              caption={stock.fundamental_score == null ? 'n/a: an input of the screen is missing or stale today' : undefined} />
             <ScoreCard label="Sentiment" value={stock.sentiment_score !== null ? stock.sentiment_score * 100 : null} max={100} min={-100} color={sentimentColor(stock.sentiment_score)}
               caption={sentimentCaption(stock)} />
           </div>
@@ -469,8 +472,8 @@ function GuidanceBlock({ signal }: { signal: GuidanceSignal }) {
 function ScoreCard({ label, value, max, min = 0, color, caption }: {
   label: string; value: number | null; max: number; min?: number; color: string; caption?: string;
 }) {
-  const display = value !== null ? value.toFixed(0) : '—';
-  const percentage = value !== null ? ((value - min) / (max - min)) * 100 : 0;
+  const display = value == null ? 'n/a' : value.toFixed(0);
+  const percentage = value != null ? ((value - min) / (max - min)) * 100 : 0;
   return (
     <div className="score-card">
       <div className="score-value" style={{ color }}>{display}</div>

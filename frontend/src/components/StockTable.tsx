@@ -1,3 +1,4 @@
+import { notComputableTooltip, scoreDisplay } from '../utils/score.ts';
 import { useState } from 'react';
 import type { Stock, IndustryAverages } from '../api.ts';
 import type { TrendData } from '../utils/trends.ts';
@@ -93,8 +94,8 @@ function formatMarketCap(value: number | null | undefined): string {
   return `$${value.toLocaleString()}`;
 }
 
-function getScoreColor(score: number | null): string {
-  if (score === null) return 'gray';
+function getScoreColor(score: number | null | undefined): string {
+  if (score == null) return 'gray';
   if (score >= 70) return '#22c55e';
   if (score >= 40) return '#f59e0b';
   return '#ef4444';
@@ -358,8 +359,9 @@ export default function StockTable({ stocks, trends, ownedSymbols, industryAvera
                   </div>
                 </td>
                 <td className="score-cell sticky-col-2">
-                  <span className="score-badge" style={{ backgroundColor: getScoreColor(stock.investability_score) }}>
-                    {stock.investability_score !== null ? stock.investability_score.toFixed(0) : '—'}
+                  <span className="score-badge" style={{ backgroundColor: getScoreColor(stock.investability_score) }}
+                    title={notComputableTooltip(stock.investability_score)}>
+                    {scoreDisplay(stock.investability_score)}
                   </span>
                 </td>
                 <td className="risk-cell">

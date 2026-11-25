@@ -8,7 +8,7 @@ are copied from the previous LATEST. Rules under test (numbers: r3-findings.md "
     as-of (never relabelled as today);
   - a group with some values today is never topped up from yesterday (mixed periods);
   - a stored value with no as-of date is not carried;
-  - fundamental_score carries its own as-of (4 days) and is flagged stale beyond it;
+  - fundamental_score is never carried from LATEST (round 4: recomputed every run, None when it cannot be);
   - guidance carries up to its 30-day window.
 Time is frozen at Sunday 2026-11-22 (latest session Friday 2026-11-20).
 """
@@ -168,30 +168,37 @@ def test_edgar_period_carries_up_to_180_days(table):
 
 
 # ---------- fundamental_score ----------
-
 @pytest.mark.regression
-def test_carried_fundamental_score_keeps_its_own_date_and_goes_stale_after_four_days(table):
-    _latest(table, fundamental_score=Decimal("61"), fundamental_score_as_of="2026-11-16")
+@pytest.mark.parametrize("as_of", ["2026-11-21", "2026-11-16", None])
+def test_fundamental_score_is_never_carried_from_latest(table, as_of):
+    """Round 4 policy: a stored score, fresh, old or undated, is not copied into today's stock."""
+    stored = {"fundamental_score": Decimal("61")}
+    if as_of:
+        stored["fundamental_score_as_of"] = as_of
+    _latest(table, **stored)
     stock = {"symbol": "K"}
     sc.backfill_from_latest([stock], TODAY)
-    assert stock["fundamental_score"] == 61
-    assert stock["fundamental_score_as_of"] == "2026-11-16"
-    assert stock["fundamental_score_stale"] is True
+    assert stock.get("fundamental_score") is None
+    assert "fundamental_score_as_of" not in stock and "fundamental_score_stale" not in stock
 
 
 @pytest.mark.regression
-def test_fresh_step4_score_is_dated_today_and_not_stale(table):
-    stock = {"symbol": "K", "fundamental_score": 70.0}
+def test_fresh_step4_score_is_dated_today(table):
+    stock = {"symbol": "K", "fundamental_score": 70.0, "passes_screen": True}
     sc.backfill_from_latest([stock], TODAY)
-    assert stock["fundamental_score_as_of"] == TODAY and stock["fundamental_score_stale"] is False
+    assert stock["fundamental_score"] == 70.0 and stock["fundamental_score_as_of"] == TODAY
+    assert "fundamental_score_stale" not in stock
 
 
 @pytest.mark.regression
-def test_carried_score_with_no_date_is_stale(table):
-    _latest(table, fundamental_score=Decimal("61"))
-    stock = {"symbol": "K"}
+def test_tracked_stock_with_a_score_today_still_gets_its_descriptive_fields_from_latest(table):
+    """The LATEST read used to depend on the score being missing; a tracked stock that failed the screen
+    but has a computed score must still keep its description and logo."""
+    _latest(table, company_description="Makes widgets", logo="http://logo")
+    stock = {"symbol": "K", "fundamental_score": 42.0}      # tracked stock: no passes_screen key
     sc.backfill_from_latest([stock], TODAY)
-    assert stock["fundamental_score_as_of"] is None and stock["fundamental_score_stale"] is True
+    assert stock["company_description"] == "Makes widgets" and stock["logo"] == "http://logo"
+    assert stock["fundamental_score"] == 42.0
 
 
 # ---------- guidance ----------
@@ -225,30 +232,42 @@ def test_carry_group_max_ages_match_the_documented_numbers():
     assert {k: g["max_days"] for k, g in fr.CARRY_GROUPS.items()} == {
         "edgar": 180, "fmp_ratios": 4, "fmp_profile": 4, "estimates": 4, "grades": 4, "targets": 4,
         "industry_pe": 4, "screen_price": 4, "growth_fy": 400}
-    assert fr.FUNDAMENTAL_SCORE_MAX_AGE_DAYS == 4
 
 
 @pytest.mark.unit
-def test_audit_element_for_fundamental_score():
-    stale = {"fundamental_score": 60, "fundamental_score_as_of": "2026-11-16"}
-    assert [r["element"] for r in fr.stale_report(stale, TODAY)] == ["fundamental_score"]
-    assert fr.stale_report({"fundamental_score": 60, "fundamental_score_as_of": "2026-11-20"}, TODAY) == []
+def test_fundamental_score_has_no_stale_window_because_it_is_never_carried():
+    assert fr.stale_report({"fundamental_score": 60, "fundamental_score_as_of": "2026-11-10"}, TODAY) == []
 
 
-@pytest.mark.regression
-def test_audit_flags_a_stored_fundamental_score_older_than_four_days():
+def _audit():
     import importlib.util
     spec = importlib.util.spec_from_file_location(
         "audit_data_integrity", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                              "scripts", "audit_data_integrity.py"))
     audit = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(audit)
-    rows = [{"symbol": "OLD", "fundamental_score": 60, "fundamental_score_as_of": "2026-11-10"},
-            {"symbol": "NEW", "fundamental_score": 60, "fundamental_score_as_of": "2026-11-20"},
-            {"symbol": "UNDATED", "fundamental_score": 60}]
-    issues = audit.audit_freshness(rows, TODAY)
-    assert {i["symbol"] for i in issues} == {"OLD", "UNDATED"}
-    assert all("[fundamental_score]" in i["message"] for i in issues)
+    return audit
+
+
+@pytest.mark.regression
+def test_audit_flags_a_fundamental_score_that_was_not_computed_in_the_run_that_wrote_the_row():
+    rows = [{"symbol": "CARRIED", "fundamental_score": 60, "fundamental_score_as_of": "2026-11-17",
+             "last_updated": "2026-11-20T22:30:00+00:00"},
+            {"symbol": "OK", "fundamental_score": 60, "fundamental_score_as_of": "2026-11-20",
+             "last_updated": "2026-11-20T22:30:00+00:00"},
+            {"symbol": "UNDATED", "fundamental_score": 60, "last_updated": "2026-11-20T22:30:00+00:00"}]
+    issues = _audit().audit_fundamental_score(rows)
+    assert {(i["symbol"], i["severity"]) for i in issues} == {("CARRIED", "MED"), ("UNDATED", "MED")}
+    assert "carried" in [i for i in issues if i["symbol"] == "CARRIED"][0]["message"]
+
+
+@pytest.mark.regression
+def test_audit_flags_a_passing_stock_with_no_score_and_marks_a_failing_one_as_not_computable():
+    rows = [{"symbol": "PASS", "passes_screen": True, "last_updated": "2026-11-20T22:30:00+00:00"},
+            {"symbol": "GRACE", "passes_screen": False, "last_updated": "2026-11-20T22:30:00+00:00"}]
+    issues = {i["symbol"]: i for i in _audit().audit_fundamental_score(rows)}
+    assert issues["PASS"]["severity"] == "HIGH" and issues["GRACE"]["severity"] == "LOW"
+    assert "not computable" in issues["GRACE"]["message"]
 
 
 # ---------- alert-checker: a drop caused by stale data says so ----------

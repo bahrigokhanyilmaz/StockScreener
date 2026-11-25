@@ -351,3 +351,40 @@ def test_valuation_price_must_equal_price():
     s["valuation_price"] = 44.0
     s["eps_ntm"] = 44.0 / 15.0
     assert any("valuation_price" in m and "price" in m for m in _amsgs(s, "MED"))
+
+
+# --- round 4, item 6: the audit tells a legacy row from a real missed refresh ---
+def _undated_row(**over):
+    row = {"symbol": "AAA", "fcf_per_share_fmp": 5.0, "period_end": "2026-09-30", "eps_ttm": 2.0}
+    row.update(over)
+    return row
+
+
+@pytest.mark.regression
+def test_undated_group_on_a_legacy_row_is_labelled_legacy_row_before_rollout():
+    issues = audit.audit_freshness([_undated_row()], today="2026-11-22")
+    undated = [i for i in issues if "[fmp_ratios]" in i["message"]]
+    assert undated and all(i["severity"] == "MED" for i in undated)      # still gates, severity unchanged
+    assert "legacy_row_before_rollout" in undated[0]["message"]
+
+
+@pytest.mark.regression
+def test_undated_group_on_a_calc_version_2_row_is_a_missed_refresh():
+    issues = audit.audit_freshness([_undated_row(calc_version=2)], today="2026-11-22")
+    undated = [i for i in issues if "[fmp_ratios]" in i["message"]]
+    assert "legacy_row_before_rollout" not in undated[0]["message"] and "never succeeded" in undated[0]["message"]
+
+
+@pytest.mark.regression
+def test_fundamental_score_must_be_computed_in_the_run_that_wrote_the_row():
+    row = {"symbol": "AAA", "fundamental_score": 61, "fundamental_score_as_of": "2026-11-16",
+           "last_updated": "2026-11-20T22:30:00+00:00", "passes_screen": True}
+    issues = audit.audit_fundamental_score([row])
+    assert [i["severity"] for i in issues] == ["MED"] and "carried" in issues[0]["message"]
+    ok = dict(row, fundamental_score_as_of="2026-11-20")
+    assert audit.audit_fundamental_score([ok]) == []
+
+
+def test_a_passing_stock_with_no_fundamental_score_is_high_and_a_failing_one_is_low():
+    rows = [{"symbol": "P", "passes_screen": True}, {"symbol": "G", "passes_screen": False}]
+    assert {i["symbol"]: i["severity"] for i in audit.audit_fundamental_score(rows)} == {"P": "HIGH", "G": "LOW"}

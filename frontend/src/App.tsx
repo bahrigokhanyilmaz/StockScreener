@@ -1,3 +1,4 @@
+import { scoreSortKey } from './utils/score.ts';
 import { useState, useEffect, useMemo } from 'react';
 import { getStocks, getPipelineStatus, getStockPrices, getPortfolio, getIndustryAverages, untrackStock, trackStock, getTrackSummary } from './api.ts';
 import type { Stock, PipelineStatus, IndustryAverages, TrackSummary } from './api.ts';
@@ -115,7 +116,7 @@ function App() {
   // Apply filters client-side (instant, no API call), sort by score
   const filteredStocks = useMemo(() => {
     const filtered = applyFilters(allStocks as unknown as Record<string, unknown>[], filters, industryAverages) as unknown as Stock[];
-    return filtered.sort((a, b) => (b.investability_score ?? 0) - (a.investability_score ?? 0));
+    return filtered.sort((a, b) => scoreSortKey(b.investability_score) - scoreSortKey(a.investability_score));
   }, [allStocks, filters, industryAverages]);
 
   // Default to first stock when data loads or filters change

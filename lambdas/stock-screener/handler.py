@@ -113,9 +113,14 @@ def apply_filter(value: Optional[float], filter_type: str, threshold: float, dat
         return False
 
 
-def calculate_fundamental_score(stock: dict, filters: dict) -> float:
+def calculate_fundamental_score(stock: dict, filters: dict) -> Optional[float]:
     """
     Calculate how STRONGLY a stock passes the filters (0-100 scale).
+
+    Returns None, never a partial average, when any hard filter has no input
+    (Missing Data = FAIL): averaging only the filters that have data would inflate the score
+    of a stock whose weak metrics are the missing ones. A stock that fails a filter with all
+    inputs present still gets a number.
 
     A stock that barely passes every filter scores 0.
     A stock that crushes every filter scores 100.
@@ -131,7 +136,7 @@ def calculate_fundamental_score(stock: dict, filters: dict) -> float:
     for filter_name, filter_config in filters.items():
         value = stock.get(filter_name)
         if value is None:
-            continue  # Skip filters where data isn't available
+            return None  # an input is missing: the score cannot be computed
 
         threshold = filter_config["default"]
         filter_type = filter_config["type"]
@@ -168,6 +173,11 @@ def calculate_fundamental_score(stock: dict, filters: dict) -> float:
 
     # Average per-filter scores (each 0-1) and scale to 0-100
     return round((sum(scores) / len(scores)) * 100, 1)
+
+
+def missing_score_inputs(stock: dict, filters: dict) -> list:
+    """Names of the hard filters that have no input on this stock (why its score is None)."""
+    return [name for name in filters if stock.get(name) is None]
 
 
 def screen_stock(stock: dict, filters: dict, thresholds: Optional[dict] = None, is_prescreen: bool = False) -> dict:
@@ -343,13 +353,38 @@ def apply_fundamentals_freshness(stocks: list, today: str) -> None:
     A stock whose EDGAR fundamentals have no period end, or a period end more than
     EDGAR_MAX_AGE_DAYS (180) old, cannot pass: Missing Data = FAIL. Step 1 already drops
     them; this guards the other sources (foreign-filer file, stored items) and records
-    `stale_inputs` for the output. Mutates the screened stocks.
+    `stale_inputs` for the output. Their `fundamental_score` is None (not computable from stale
+    inputs). Mutates the screened stocks.
     """
     for stock in stocks:
         report = stale_report({"eps_ttm": 1, "period_end": stock.get("period_end")}, today, ["edgar"])
         if report:
             stock["passes_screen"] = False
+            stock["fundamental_score"] = None   # built from inputs that are not current: not computable
             stock["stale_inputs"] = report
+
+
+def screen_tracked_stocks(tracked: list, filters: dict, today: str) -> list:
+    """
+    Full screen (Missing Data = FAIL) of the tracked stocks Step 3 refreshed. One row each:
+    `fundamental_score` (None when any hard-filter input is missing, with the names in
+    `score_missing_inputs`), `fundamental_score_as_of` (today), `passes_screen`, `filter_results`
+    and `stale_inputs`. Step 5 hands the score to Step 7, which never carries one from LATEST.
+    """
+    screened = [screen_stock(stock, filters, None, False) for stock in tracked]
+    apply_fundamentals_freshness(screened, today)
+    rows = []
+    for s in screened:
+        rows.append({
+            "symbol": s.get("symbol"),
+            "fundamental_score": s["fundamental_score"],
+            "fundamental_score_as_of": today,
+            "score_missing_inputs": missing_score_inputs(s, filters),
+            "passes_screen": s["passes_screen"],
+            "filter_results": s["filter_results"],
+            "stale_inputs": s.get("stale_inputs"),
+        })
+    return rows
 
 
 def compute_and_persist_industry_medians(stocks: list[dict]):
@@ -532,6 +567,7 @@ def handler(event, context):
         - metadata: summary stats
     """
     stocks = event.get("stocks") or event.get("enriched_stocks") or []
+    tracked_stocks = event.get("tracked_stocks") or []
     custom_thresholds = event.get("thresholds")  # Optional: for slider exploration
     is_prescreen_mode = event.get("prescreen", False)  # Explicit flag from Step Functions
 
@@ -540,10 +576,11 @@ def handler(event, context):
         from pipeline_io import read_pipeline_input
         pipeline_data = read_pipeline_input(event)
         stocks = pipeline_data.get("stocks") or pipeline_data.get("enriched_stocks") or []
+        tracked_stocks = pipeline_data.get("tracked_stocks") or tracked_stocks
         custom_thresholds = pipeline_data.get("thresholds") or custom_thresholds
         is_prescreen_mode = pipeline_data.get("prescreen", False)
 
-    if not stocks:
+    if not stocks and not tracked_stocks:
         return {
             "passing_stocks": [],
             "near_misses": [],
@@ -561,7 +598,11 @@ def handler(event, context):
 
     # Screen each stock
     screened = [screen_stock(stock, filters, custom_thresholds, is_prescreen_mode) for stock in stocks]
-    apply_fundamentals_freshness(screened, new_york_date())
+    today = new_york_date()
+    apply_fundamentals_freshness(screened, today)
+    if not is_prescreen_mode:
+        for s in screened:
+            s["fundamental_score_as_of"] = today   # computed in this run; never carried
     stale_count = sum(1 for s in screened if s.get("stale_inputs"))
     if stale_count:
         print(f"  {stale_count} stocks have no EDGAR period end or one older than 180 days: cannot pass")
@@ -577,8 +618,9 @@ def handler(event, context):
     ]
 
     # Sort by fundamental score (best first)
-    passing.sort(key=lambda s: s["fundamental_score"], reverse=True)
-    near_misses.sort(key=lambda s: s["fundamental_score"], reverse=True)
+    # A score is None when an input is missing; such a stock sorts last
+    passing.sort(key=lambda s: s["fundamental_score"] or 0, reverse=True)
+    near_misses.sort(key=lambda s: s["fundamental_score"] or 0, reverse=True)
 
     # Hollow growth exclusion: stocks where near-term earnings improve
     # but long-term growth is flat/negative are value traps (cost-cutting, not real growth).
@@ -603,15 +645,24 @@ def handler(event, context):
     print(f"Results: {len(passing)} passing, {len(near_misses)} near-misses, "
           f"{len(stocks) - len(passing) - len(near_misses)} rejected")
 
+    # Tracked stocks (ACTIVE, GRACE, MANUAL) that Step 3 refreshed but that are not candidates:
+    # screened with the same rules so every tracked stock gets a score computed today. They are
+    # not added to passing_stocks or near_misses (those drive the Step 5 gates and new-passer alerts).
+    tracked_screened = screen_tracked_stocks(tracked_stocks, filters, today) if not is_prescreen_mode else []
+    if tracked_screened:
+        none_count = sum(1 for t in tracked_screened if t["fundamental_score"] is None)
+        print(f"  Tracked stocks screened: {len(tracked_screened)} ({none_count} with no computable score)")
     result = {
         "passing_stocks": passing,
         "near_misses": near_misses,
         "all_screened": screened,
+        "tracked_screened": tracked_screened,
         "metadata": {
             "total_screened": len(stocks),
             "passing_count": len(passing),
             "near_miss_count": len(near_misses),
             "rejected_count": len(stocks) - len(passing) - len(near_misses),
+            "tracked_screened_count": len(tracked_screened),
             "filters_applied": len(filters),
             "custom_thresholds_used": custom_thresholds is not None,
         },

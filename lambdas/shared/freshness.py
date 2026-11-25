@@ -27,9 +27,6 @@ GROWTH_PERIOD_MAX_AGE_DAYS = 400
 GUIDANCE_MAX_AGE_DAYS = 30        # same as the guidance penalty decay
 HHI_MAX_AGE_DAYS = 7              # industry HHI is recomputed daily: a long weekend plus one missed run
 INDUSTRY_AVG_MAX_AGE_DAYS = 7
-# fundamental_score is computed from the FMP, estimate and EDGAR inputs above; the 4-day limit
-# of the daily-refreshed ones applies to the score itself.
-FUNDAMENTAL_SCORE_MAX_AGE_DAYS = 4
 
 
 def parse_day(value):
@@ -142,11 +139,6 @@ ELEMENTS = {
         "as_of": lambda i: i.get("hhi_as_of"), "max_days": HHI_MAX_AGE_DAYS,
         "data": ("hhi_score",), "fields": (), "hard": False,
     },
-    # Not cleared: the score is a stored result, its date is the day Step 4 computed it.
-    "fundamental_score": {
-        "as_of": lambda i: i.get("fundamental_score_as_of"), "max_days": FUNDAMENTAL_SCORE_MAX_AGE_DAYS,
-        "data": ("fundamental_score",), "fields": (), "hard": False,
-    },
 }
 # The gate nulls these. Price is decided where the bars are read; guidance and HHI have their own
 # window logic (guidance_is_current, fresh_hhi_by_industry) and are only audited here.
@@ -214,7 +206,6 @@ CARRY_EXEMPT = {
     "weburl": "Company website URL; no number or date feeds a filter, score or alert.",
     "sector": "Classification label, changes about once in years; feeds no filter or score.",
     "industry": "Classification label, changes about once in years; feeds no filter or score.",
-    "fundamental_score": "Carried with its own fundamental_score_as_of and flagged stale after 4 days.",
     "pe_industry_q1": "Legacy name of pe_industry_median, renamed before carrying; the group rules apply.",
 }
 def _has_data(item, names):

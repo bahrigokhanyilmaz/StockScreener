@@ -339,8 +339,12 @@ def handler(event, context):
         print(f"  Excluded: {gated_count} stocks (low volume or no analyst coverage)")
     passing_stocks = qualified_stocks
 
-    # Also include ACTIVE and GRACE tracked stocks from DynamoDB
-    # (they need fresh news/sentiment/competition even if they failed today's filters)
+    # Also include ACTIVE, GRACE and MANUAL tracked stocks from DynamoDB
+    # (they need fresh news/sentiment/competition even if they failed today's filters).
+    # Each carries the fundamental_score Step 4 computed today (never one read from LATEST).
+    scores_today = {}
+    for row in data.get("all_screened", []) + data.get("tracked_screened", []):
+        scores_today[row.get("symbol")] = row
     tracked_stocks = []
     table = None
     try:
@@ -350,24 +354,42 @@ def handler(event, context):
             dynamodb = boto3.resource("dynamodb")
             table = dynamodb.Table(table_name)
             passing_symbols = {s.get("symbol") for s in passing_stocks}
-            for status in ["GRACE", "ACTIVE"]:
+            seen = set()
+            manual_marks = []
+            def add(item):
+                symbol = item.get("symbol")
+                if symbol in passing_symbols or symbol in seen:
+                    return
+                seen.add(symbol)
+                row = scores_today.get(symbol) or {}
+                tracked_stocks.append({
+                    "symbol": symbol,
+                    "company_name": item.get("company_name", ""),
+                    "sic_industry": item.get("sic_industry", ""),
+                    "price": float(item["price"]) if item.get("price") else None,
+                    "fundamental_score": row.get("fundamental_score"),
+                    "fundamental_score_as_of": row.get("fundamental_score_as_of"),
+                })
+            for status in ["GRACE", "ACTIVE", "MANUAL"]:
                 resp = table.query(
                     IndexName="tracking-status-index",
                     KeyConditionExpression=boto3.dynamodb.conditions.Key("tracking_status").eq(status),
                 )
                 for item in resp.get("Items", []):
-                    if item.get("SK") == "LATEST" and item.get("symbol") not in passing_symbols:
-                        tracked_stocks.append({
-                            "symbol": item.get("symbol"),
-                            "company_name": item.get("company_name", ""),
-                            "sic_industry": item.get("sic_industry", ""),
-                            "price": float(item["price"]) if item.get("price") else None,
-                        })
+                    if item.get("SK") == "LATEST":
+                        add(item)
+                    elif item.get("SK") == "TRACKING" and status == "MANUAL":
+                        manual_marks.append(item.get("symbol"))
+            for symbol in manual_marks:
+                if symbol in seen or symbol in passing_symbols:
+                    continue
+                latest = table.get_item(Key={"PK": f"STOCK#{symbol}", "SK": "LATEST"}).get("Item")
+                if latest:
+                    add(latest)
             if tracked_stocks:
-                print(f"  Including {len(tracked_stocks)} tracked stocks (ACTIVE+GRACE) for news refresh")
+                print(f"  Including {len(tracked_stocks)} tracked stocks (ACTIVE+GRACE+MANUAL) for news refresh")
     except Exception as e:
         print(f"  Warning: Could not load tracked stocks: {e}")
-
     all_stocks = passing_stocks + tracked_stocks
     symbols = [s.get("symbol") for s in all_stocks if s.get("symbol")]
 

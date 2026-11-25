@@ -30,10 +30,18 @@ export default function ScoreHistoryChart({ history, initialRange = '30D' }: { h
         aria-label="Investability score history"
       >
         {view.bars.map((p, i) => {
-          const h = (Math.max(5, p.investability_score ?? 0) / 100) * CHART_HEIGHT;
+          // A day with no computable score is a gap, not a low bar: no fill, only the tooltip
+          if (p.investability_score == null) {
+            return (
+              <rect key={p.date} x={i * slot} y={0} width={barWidth} height={CHART_HEIGHT} fill="none" pointerEvents="all">
+                <title>{`${p.date}: not computable`}</title>
+              </rect>
+            );
+          }
+          const h = (Math.max(5, p.investability_score) / 100) * CHART_HEIGHT;
           return (
             <rect key={p.date} x={i * slot} y={CHART_HEIGHT - h} width={barWidth} height={h} fill={scoreColor(p.investability_score)}>
-              <title>{`${p.date}: ${p.investability_score ?? 'n/a'}`}</title>
+              <title>{`${p.date}: ${p.investability_score}`}</title>
             </rect>
           );
         })}

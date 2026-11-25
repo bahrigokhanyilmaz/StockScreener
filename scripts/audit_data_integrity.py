@@ -322,9 +322,14 @@ def audit_freshness(latest_items, today=None):
         sym = s.get("symbol")
         for r in stale_report(s, today):
             if r["reason"] == "missing_as_of":
+                if s.get("calc_version") in (None, 1):
+                    # Written before the as-of dates existed: expected until the first run after the
+                    # rollout refreshes the row (Step 3 refreshes every tracked stock). Still MED.
+                    cause = "legacy_row_before_rollout: no calc_version 2, written before as-of dates existed"
+                else:
+                    cause = "calc_version 2 row: the fetch for this element never succeeded (a missed refresh)"
                 issues.append({"severity": "MED", "symbol": sym,
-                               "message": f"[{r['element']}] missing as-of date (max age {r['max_days']} days); "
-                                          f"row written before as-of dates, or the fetch never succeeded"})
+                               "message": f"[{r['element']}] missing as-of date (max age {r['max_days']} days); {cause}"})
             else:
                 sev = "HIGH" if r["age_days"] > 3 * r["max_days"] else "MED"
                 issues.append({"severity": sev, "symbol": sym,
@@ -334,6 +339,39 @@ def audit_freshness(latest_items, today=None):
             issues.append({"severity": "MED", "symbol": sym,
                            "message": f"price_stale: last close {s.get('price_as_of')} is older than the maximum; "
                                       f"price and market cap were cleared"})
+    return issues
+
+
+def audit_fundamental_score(latest_items):
+    """
+    fundamental_score is recomputed every run for every tracked stock and never carried (round 4).
+    A LATEST row is written in the same run that computes the score, so `fundamental_score_as_of`
+    must equal the New York date of the row's `last_updated`. Flags (pure function):
+      HIGH  a passing stock (`passes_screen` true) with no fundamental_score
+      MED   a score with no as-of date, or an as-of that differs from the row's write date (carried)
+    A tracked stock with no score that does not pass is the intended "not computable" state: LOW.
+    """
+    issues = []
+    for s in latest_items:
+        sym = s.get("symbol")
+        score = s.get("fundamental_score")
+        if score is None:
+            if s.get("passes_screen"):
+                issues.append({"severity": "HIGH", "symbol": sym,
+                               "message": "passes_screen is true but fundamental_score is missing"})
+            else:
+                issues.append({"severity": "LOW", "symbol": sym,
+                               "message": "fundamental_score not computable today (a screen input is missing or stale); "
+                                          "investability is not shown"})
+            continue
+        as_of = s.get("fundamental_score_as_of")
+        written = new_york_date(parse_utc_iso(s.get("last_updated"))) if parse_utc_iso(s.get("last_updated")) else None
+        if not as_of:
+            issues.append({"severity": "MED", "symbol": sym, "message": "fundamental_score has no as-of date"})
+        elif written and str(as_of)[:10] != written:
+            issues.append({"severity": "MED", "symbol": sym,
+                           "message": f"fundamental_score as of {as_of} but the row was written {written}: "
+                                      f"the score was carried, not recomputed"})
     return issues
 
 
@@ -392,6 +430,7 @@ def main():
                 for s in latest}
     issues += audit_news(latest, articles)
     issues += audit_freshness(latest)
+    issues += audit_fundamental_score(latest)
     issues += audit_industry_avg(_scan(table, FilterExpression=Attr("PK").begins_with("INDUSTRY_AVG#"),
                                        ProjectionExpression="PK, industry, last_updated"))
     orphans = find_orphans(table)

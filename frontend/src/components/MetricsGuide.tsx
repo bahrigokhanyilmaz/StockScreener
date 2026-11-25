@@ -328,7 +328,7 @@ export default function MetricsGuide({ stock }: Props) {
         FMP ratios, estimates, grades, targets and the industry P/E median 4 days; SEC financials 180 days after the
         quarter ended; guidance 30 days; industry HHI and averages 7 days; news 14 days. Older values are cleared, and a
         filter that needs one fails. A value kept from the previous run keeps its own older date and is carried only inside
-        these limits; the fundamental score of a stock that skipped screening shows its date and is flagged after 4 days. Trailing-12-month figures always end at the latest reported quarter or are blank.
+        these limits. The fundamental score is never carried: it is recomputed every run for every tracked stock (ACTIVE, GRACE and manually marked), and when a screen input is missing or stale it is blank and the investability score is shown as "not computable" (a dash). Trailing-12-month figures always end at the latest reported quarter or are blank. Free cash flow from SEC filings is operating cash flow minus capex and is blank when the capex is missing (a capex of 0 reported by the company counts as 0).
       </p>
       {/* Comparison Table */}
       {loading ? (
@@ -400,6 +400,7 @@ export default function MetricsGuide({ stock }: Props) {
             <p>• At the threshold = 0 (you just barely passed)</p>
             <p>• At the best end of the range = 1.0 (you crushed it)</p>
             <p><strong>Final score:</strong> average of all per-filter scores × 100</p>
+            <p><strong>Missing input:</strong> if any filter has no value for the stock (or its SEC financials are stale), the Fundamental Score is blank, not an average of the filters that have data. The Investability Score is then "not computable" and is not replaced by an older number or by 0. Blank growth rates (Rev ←, EPS ←) are not filters: a blank Rev ← only means the operating-margin override for negative margins cannot apply.</p>
             <p><strong>Example:</strong> PEG threshold is 1.0 (best possible is 0.1). Stock with PEG 0.3: score = (1.0 - 0.3) / (1.0 - 0.1) = 0.78. Stock at PEG 0.95: score = (1.0 - 0.95) / (1.0 - 0.1) = 0.06 (barely passed). If all filters average 0.60, the Fundamental Score = <strong>60</strong>.</p>
           </div>
         </div>

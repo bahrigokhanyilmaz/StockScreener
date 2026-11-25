@@ -188,13 +188,14 @@ def _latest(table, symbol, status, **extra):
     table.put_item(Item=item)
 
 
-def test_load_tracked_symbols_returns_active_and_grace(table):
+def test_load_tracked_symbols_returns_active_grace_and_manual(table):
     _latest(table, "AAA", "ACTIVE")
     _latest(table, "BBB", "GRACE")
     _latest(table, "CCC", "MANUAL")
     got = {s["symbol"]: s for s in enrichment.load_tracked_symbols(table)}
-    assert set(got) == {"AAA", "BBB"}
+    assert set(got) == {"AAA", "BBB", "CCC"}
     assert got["AAA"]["company_name"] == "AAA Inc"
+    assert got["CCC"]["tracking_status"] == "MANUAL"
 
 
 def test_tracked_non_candidate_gets_enrichment_fields_in_latest(table, sim):

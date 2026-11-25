@@ -205,6 +205,17 @@ def stamp_industry_as_of(stocks: list, price_date: str) -> None:
 # STAGE 2: Local compute & pre-filter
 # ==========================================
 
+def load_step1_universe(s3, bucket: str) -> list:
+    """Today's Step 1 output (every stock with its EDGAR fundamentals and `period_end`), [] if absent."""
+    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    resp = s3.list_objects_v2(Bucket=bucket, Prefix=f"pipeline/{today_str}/step1_fundamentals_")
+    keys = [obj["Key"] for obj in resp.get("Contents", [])]
+    if not keys:
+        return []
+    body = s3.get_object(Bucket=bucket, Key=keys[-1])["Body"].read().decode("utf-8")
+    return json.loads(body).get("stocks", [])
+
+
 def local_prefilter(stocks: list, prices: dict) -> tuple[list, list, dict, dict, dict]:
     """
     Calculate P/E locally, compute industry P/E medians, and apply filters.
@@ -269,15 +280,7 @@ def local_prefilter(stocks: list, prices: dict) -> tuple[list, list, dict, dict,
             industry_map = json.loads(resp["Body"].read().decode("utf-8"))
 
             # Load full Step 1 output (all ~4,500 stocks with TTM EPS)
-            today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-            resp = s3.list_objects_v2(Bucket=bucket, Prefix=f"pipeline/{today_str}/step1_fundamentals_")
-            step1_keys = [obj["Key"] for obj in resp.get("Contents", [])]
-            all_universe_stocks = []
-            if step1_keys:
-                step1_resp = s3.get_object(Bucket=bucket, Key=step1_keys[-1])
-                step1_data = json.loads(step1_resp["Body"].read().decode("utf-8"))
-                all_universe_stocks = step1_data.get("stocks", [])
-
+            all_universe_stocks = load_step1_universe(s3, bucket)
             # Compute P/E for the full universe using Polygon prices, grouped by
             # 4-digit SIC (so we can fall back to the 3-digit group when thin).
             pe_by_sic: dict[str, list] = defaultdict(list)
@@ -510,34 +513,51 @@ def _persist_enrichment_snapshot_to_latest(stock: dict, profile_fetched: bool = 
 
 
 def load_tracked_symbols(table) -> list:
-    """ACTIVE and GRACE tracked stocks (GSI tracking-status-index, LATEST rows) as seed
-    dicts for the FMP refresh. EDGAR inputs come from what LATEST stored (eps_ttm and
-    the trailing growth rates); a missing one stays None and is reported as missing."""
+    """ACTIVE, GRACE and MANUAL tracked stocks (GSI tracking-status-index) as seed dicts for the
+    FMP refresh. A stock is seeded from its LATEST row. A MANUAL mark whose LATEST row is not on
+    the index under MANUAL is found through its TRACKING row; a mark with no LATEST row at all has
+    nothing to refresh and is skipped. EDGAR inputs come from what LATEST stored (`eps_ttm`, the
+    trailing growth rates and `period_end`, which Step 4 checks against the 180-day limit); a
+    missing one stays None and is reported as missing. FMP-sourced ratios are not seeded: they
+    come from this run's FMP call or stay None (Missing Data = FAIL)."""
     from boto3.dynamodb.conditions import Key
-
     def num(v):
         return float(v) if v is not None else None
-    out = []
-    for status in ("ACTIVE", "GRACE"):
+    def seed(item, status):
+        return {
+            "symbol": item["symbol"],
+            "company_name": item.get("company_name", ""),
+            "sic_industry": item.get("sic_industry", ""),
+            "eps": num(item.get("eps_ttm")),
+            "eps_growth_yoy": num(item.get("eps_growth_yoy")),
+            "revenue_growth_yoy": num(item.get("revenue_growth_yoy")),
+            "period_end": item.get("period_end"),
+            "tracking_status": status,
+        }
+    out, seen, manual_marks = [], set(), []
+    for status in ("ACTIVE", "GRACE", "MANUAL"):
         kwargs = {"IndexName": "tracking-status-index",
                   "KeyConditionExpression": Key("tracking_status").eq(status)}
         while True:
             resp = table.query(**kwargs)
             for item in resp.get("Items", []):
-                if item.get("SK") != "LATEST" or not item.get("symbol"):
+                if not item.get("symbol"):
                     continue
-                out.append({
-                    "symbol": item["symbol"],
-                    "company_name": item.get("company_name", ""),
-                    "sic_industry": item.get("sic_industry", ""),
-                    "eps": num(item.get("eps_ttm")),
-                    "eps_growth_yoy": num(item.get("eps_growth_yoy")),
-                    "revenue_growth_yoy": num(item.get("revenue_growth_yoy")),
-                    "tracking_status": status,
-                })
+                if item.get("SK") == "LATEST" and item["symbol"] not in seen:
+                    seen.add(item["symbol"])
+                    out.append(seed(item, status))
+                elif item.get("SK") == "TRACKING" and status == "MANUAL":
+                    manual_marks.append(item["symbol"])
             if not resp.get("LastEvaluatedKey"):
                 break
             kwargs["ExclusiveStartKey"] = resp["LastEvaluatedKey"]
+    for symbol in manual_marks:
+        if symbol in seen:
+            continue
+        latest = table.get_item(Key={"PK": f"STOCK#{symbol}", "SK": "LATEST"}).get("Item")
+        if latest and latest.get("symbol"):
+            seen.add(symbol)
+            out.append(seed(latest, "MANUAL"))
     return out
 
 
@@ -788,7 +808,7 @@ def run_fmp_enrichment(candidates: list, tracked: list, api_key: str, business_d
     Stage 3: FMP enrichment of the pre-filter candidates, then the N1 refresh of tracked
     stocks that are not candidates. FMP_WORKERS threads share one rate limiter. Tasks are
     queued candidates first, so the tracked refresh only uses the time candidates leave.
-    Returns {"enriched", "tracked_refreshed", "deferred", "fmp_calls"}; deferred stocks
+    Returns {"enriched", "tracked_refreshed", "deferred", "fmp_calls", "tracked_incomplete"}; deferred stocks
     were not started because their budget ran out (they are marked `_fmp_deferred`).
     `start` is the handler's start on the `_now()` clock, so Stages A-C count against the
     budgets (default: the start of this phase). `deadline` is the Lambda-remaining-time
@@ -803,6 +823,7 @@ def run_fmp_enrichment(candidates: list, tracked: list, api_key: str, business_d
            [(s, True, TRACKED_BUDGET_S) for s in tracked]
     enriched = tracked_refreshed = 0
     deferred = []
+    incomplete = []     # tracked stocks refreshed with at least one failed FMP call
     with ThreadPoolExecutor(max_workers=FMP_WORKERS) as pool:
         futures = [(stock, is_tracked, pool.submit(_fetch_fmp_bundle, stock, api_key, business_date,
                                                    is_tracked, start, budget, deadline))
@@ -828,6 +849,8 @@ def run_fmp_enrichment(candidates: list, tracked: list, api_key: str, business_d
                                 fetched=res["fetched"])
                 if not res["complete"]:
                     print(f"    {symbol}: WARN some FMP calls failed; stored values kept for the missing fields")
+                    if is_tracked:
+                        incomplete.append(symbol)
                 _persist_enrichment_snapshot_to_latest(
                     stock, profile_fetched=res["profile_fetched"], complete=res["complete"])
                 if is_tracked:
@@ -842,7 +865,7 @@ def run_fmp_enrichment(candidates: list, tracked: list, api_key: str, business_d
     with _CALL_LOCK:
         calls = _FMP_CALLS - calls_before
     return {"enriched": enriched, "tracked_refreshed": tracked_refreshed,
-            "deferred": deferred, "fmp_calls": calls}
+            "deferred": deferred, "fmp_calls": calls, "tracked_incomplete": incomplete}
 
 
 def compute_industry_pe_thresholds(pe_by_sic: dict):
@@ -1185,11 +1208,24 @@ def handler(event, context):
     if table_name:
         try:
             by_symbol = {s.get("symbol"): s for s in all_enriched}
-            for seed in load_tracked_symbols(boto3.resource("dynamodb").Table(table_name)):
+            seeds = load_tracked_symbols(boto3.resource("dynamodb").Table(table_name))
+            universe = {}
+            if bucket and any(sd["symbol"] not in by_symbol for sd in seeds):
+                # Tracked stocks that failed the pre-screen take today's EDGAR inputs (with their
+                # period_end) from the Step 1 output, the same source a candidate has; LATEST only
+                # fills in a stock that Step 1 does not list.
+                universe = {u.get("symbol"): u for u in load_step1_universe(boto3.client("s3"), bucket)}
+            for seed in seeds:
                 sym = seed["symbol"]
                 if sym in candidate_symbols:
                     continue
+                if sym not in by_symbol and sym in universe:
+                    seed = {**universe[sym], "company_name": seed.get("company_name") or universe[sym].get("company_name", ""),
+                            "sic_industry": seed.get("sic_industry", ""), "tracking_status": seed["tracking_status"]}
                 stock = by_symbol.get(sym) or seed       # pre-screen passer keeps its EDGAR inputs
+                if stock is seed and industry_pe_median.get(seed.get("sic_industry")) is not None:
+                    # not a pre-screen passer: its industry P/E median comes from this run's universe
+                    stock["_pe_industry_median"] = stock["pe_industry_median"] = industry_pe_median[seed["sic_industry"]]
                 if all_prices.get(sym):
                     stock["price"] = all_prices[sym]
                     stock["price_date"] = trading_date
@@ -1245,8 +1281,20 @@ def handler(event, context):
         except Exception as e:
             print(f"  Warning: Could not persist P/E medians: {e}")
 
+    tracked_symbols = {s.get("symbol") for s in tracked}
+    tracked_unrefreshed = sorted(
+        {s for s in fmp["deferred"] if s in tracked_symbols}
+        | {s.get("symbol") for s in tracked if s.get("_fmp_excluded")}
+        | set(fmp["tracked_incomplete"]))
+    if tracked_unrefreshed:
+        print(f"  WARN {len(tracked_unrefreshed)} tracked stocks not fully refreshed (their score may be None): "
+              f"{tracked_unrefreshed}")
     result = {
         "enriched_stocks": final_candidates,
+        # Tracked non-candidates after the FMP refresh (with whatever inputs they have): Step 4
+        # computes their fundamental_score today. Kept out of enriched_stocks so candidate
+        # behaviour and the Step 5 gates are unchanged.
+        "tracked_stocks": tracked,
         "metadata": {
             "total_stocks": len(passing),
             "prices_matched": sum(1 for s in final_candidates if s.get("price")),
@@ -1256,6 +1304,7 @@ def handler(event, context):
             "peg_available": peg_count,
             "trading_date": trading_date,
             "tracked_refreshed": fmp["tracked_refreshed"],
+            "tracked_unrefreshed": tracked_unrefreshed,
             "fmp_calls": fmp["fmp_calls"],
             "fmp_deferred": fmp["deferred"],
             "industries_with_pe_median": len(industry_pe_median),

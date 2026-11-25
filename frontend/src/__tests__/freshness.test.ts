@@ -61,12 +61,14 @@ describe('dataAsOfRows', () => {
     expect(rows[1].text).toBe('quarter ended Sep 30 (53d ago)');
     expect(rows[8].text).toBe('earnings Nov 5 (17d ago)');
   });
-  it('shows the date of a carried fundamental score and marks it stale beyond 4 days', () => {
-    const carried = mk({ fundamental_score_as_of: '2026-11-16',
-      data_staleness: [{ element: 'fundamental_score', as_of: '2026-11-16', age_days: 6, max_days: 4, reason: 'too_old' }] });
-    const row = dataAsOfRows(carried, NOW).find(r => r.label === 'Fundamental score');
-    expect(row).toEqual({ label: 'Fundamental score', text: 'Nov 16 (6d ago)', stale: true });
-    expect(stalenessNote(carried)).toContain('fundamental score 6d old (limit 4d)');
+  it('shows the run that computed the fundamental score, with no stale mark (it is never carried)', () => {
+    const row = dataAsOfRows(mk({ fundamental_score: 61, fundamental_score_as_of: '2026-11-20' }), NOW)
+      .find(r => r.label === 'Fundamental score');
+    expect(row).toEqual({ label: 'Fundamental score', text: 'Nov 20 (2d ago)', stale: false });
+  });
+  it('says "not computable today" when there is no fundamental score', () => {
+    const row = dataAsOfRows(mk({ fundamental_score: null }), NOW).find(r => r.label === 'Fundamental score');
+    expect(row).toEqual({ label: 'Fundamental score', text: 'not computable today', stale: false });
   });
   it('marks the element the pipeline cleared as stale', () => {
     const rows = dataAsOfRows(stock, NOW);

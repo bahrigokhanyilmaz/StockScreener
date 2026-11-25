@@ -735,9 +735,11 @@ class EdgarProvider(DataProvider):
                 operating_income_growth = (operating_income - prev_operating_income) / prev_operating_income
 
             # Free cash flow per share (operating cash flow - capex) / shares
+            # A missing capex is not zero: without it FCF is None (Missing Data = FAIL). A capex
+            # row of 0 is a reported zero and is used. Companyfacts recovers the rest (see backfill).
             fcf_per_share = None
-            if operating_cf and shares and shares > 0:
-                fcf = operating_cf - (capex or 0)  # capex is typically positive in EDGAR
+            if operating_cf is not None and capex is not None and shares and shares > 0:
+                fcf = operating_cf - capex  # capex is positive in EDGAR
                 fcf_per_share = fcf / shares
 
             # Interest Coverage Ratio: Operating Income / Interest Expense
@@ -976,8 +978,8 @@ class EdgarProvider(DataProvider):
                 capex = compute_ttm_from_facts(facts, "PaymentsToAcquirePropertyPlantAndEquipment")
                 if capex is None:
                     capex = compute_ttm_from_facts(facts, "PaymentsToAcquireProductiveAssets")
-                if ocf is not None:
-                    fcf = ocf - (capex or 0)
+                if ocf is not None and capex is not None:   # no capex tag: FCF stays None, never ocf - 0
+                    fcf = ocf - capex
                     stock.fcf_per_share = round(fcf / shares, 4)
                     recovered("fcf_per_share")
 

@@ -102,6 +102,17 @@ def attach_staleness(stock: dict, today: str) -> None:
     stock["data_staleness"] = stale_report(stock, today)
 
 
+def attach_score_status(stock: dict) -> None:
+    """
+    Step 7 stores no investability_score when the fundamental score could not be computed today
+    (an input is missing or stale), so the key is absent. Return it as an explicit null with
+    `score_not_computable` true, so the UI shows "not computable" instead of a number or a gap.
+    """
+    for key in ("investability_score", "fundamental_score"):
+        stock.setdefault(key, None)
+    stock["score_not_computable"] = stock["investability_score"] is None
+
+
 def attach_industry_staleness(row: dict, today: str) -> None:
     """Industry averages carry the day they were computed and whether that is older than 7 days."""
     day = parse_day(row.get("last_updated"))
@@ -190,6 +201,7 @@ def get_stocks():
     today_et = eastern_today()
     for s in all_stocks:
         attach_staleness(s, today_et)
+        attach_score_status(s)
         if s.get("tracking_status") == "GRACE":
             gs = grace_start_by_symbol.get(s.get("symbol"))
             if gs:
@@ -201,7 +213,9 @@ def get_stocks():
                     pass
 
     # Sort by investability score (highest first)
-    all_stocks.sort(key=lambda s: s.get("investability_score") or 0, reverse=True)
+    # Highest first; a stock with no computable investability (missing key) goes last
+    all_stocks.sort(key=lambda s: (s.get("investability_score") is not None, s.get("investability_score") or 0),
+                    reverse=True)
 
     return response(200, {
         "stocks": all_stocks,
@@ -229,6 +243,7 @@ def get_stock_detail(ticker: str):
 
     stock = decimal_to_float(item)
     attach_staleness(stock, eastern_today())
+    attach_score_status(stock)
     return response(200, {"stock": stock})
 
 
