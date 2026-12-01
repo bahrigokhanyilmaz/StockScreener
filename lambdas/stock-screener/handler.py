@@ -352,7 +352,7 @@ def apply_fundamentals_freshness(stocks: list, today: str) -> None:
     """
     A stock whose EDGAR fundamentals have no period end, or a period end more than
     EDGAR_MAX_AGE_DAYS (180) old, cannot pass: Missing Data = FAIL. Step 1 already drops
-    them; this guards the other sources (foreign-filer file, stored items) and records
+    them; this guards stored items carried into the run and records
     `stale_inputs` for the output. Their `fundamental_score` is None (not computable from stale
     inputs). Mutates the screened stocks.
     """

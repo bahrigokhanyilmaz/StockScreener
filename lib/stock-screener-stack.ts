@@ -555,6 +555,51 @@ export class StockScreenerStack extends cdk.Stack {
       comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
     }).addAlarmAction(new cloudwatchActions.SnsAction(alertTopic));
+    // A pipeline run that fails, times out or is aborted emails the alerts topic. Step 1 now raises
+    // when SEC's filing index cannot be read (it never runs on a smaller universe), so a failed run
+    // must not be silent.
+    new cloudwatch.Alarm(this, 'PipelineFailedAlarm', {
+      alarmName: 'stock-screener-pipeline-failed',
+      alarmDescription: 'A stock-screener-pipeline execution failed, timed out or was aborted',
+      metric: new cloudwatch.MathExpression({
+        expression: 'failed + timedOut + aborted',
+        usingMetrics: {
+          failed: stateMachine.metricFailed({ period: cdk.Duration.minutes(5), statistic: 'Sum' }),
+          timedOut: stateMachine.metricTimedOut({ period: cdk.Duration.minutes(5), statistic: 'Sum' }),
+          aborted: stateMachine.metricAborted({ period: cdk.Duration.minutes(5), statistic: 'Sum' }),
+        },
+        period: cdk.Duration.minutes(5),
+      }),
+      threshold: 1,
+      evaluationPeriods: 1,
+      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    }).addAlarmAction(new cloudwatchActions.SnsAction(alertTopic));
+
+    // Step 1 builds ~4,600 companies from the bulk frames plus ~900 from their own filings
+    // (rate-limited SEC calls); alert at 800 s so growth is seen before the 900 s timeout.
+    new cloudwatch.Alarm(this, 'Step1DurationAlarm', {
+      alarmName: 'stock-screener-step1-duration',
+      alarmDescription: 'Step 1 (EDGAR fundamentals) ran 800 s or longer; the Lambda timeout is 900 s',
+      metric: fundamentalsFetcher.metricDuration({ period: cdk.Duration.minutes(5), statistic: 'Maximum' }),
+      threshold: 800000,
+      evaluationPeriods: 1,
+      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    }).addAlarmAction(new cloudwatchActions.SnsAction(alertTopic));
+
+    // The monthly job timed out silently from 2026-09 to 2026-12 (it caught its own errors and
+    // returned success). It now raises, and an error or timeout emails the alerts topic.
+    new cloudwatch.Alarm(this, 'TagDiscoveryFailedAlarm', {
+      alarmName: 'stock-screener-tag-discovery-failed',
+      alarmDescription: 'The monthly EDGAR tag-discovery Lambda failed or timed out',
+      metric: tagDiscovery.metricErrors({ period: cdk.Duration.minutes(5), statistic: 'Sum' }),
+      threshold: 1,
+      evaluationPeriods: 1,
+      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    }).addAlarmAction(new cloudwatchActions.SnsAction(alertTopic));
+
     new scheduler.CfnSchedule(this, 'DailySchedule', {
       name: 'stock-screener-daily-trigger',
       description: 'Triggers the pipeline weekdays at 5 PM America/New_York (DST-aware), after the 4 PM close',

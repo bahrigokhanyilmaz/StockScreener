@@ -79,7 +79,6 @@ def test_tracked_stocks_that_fail_the_prescreen_get_todays_edgar_inputs_and_indu
     s3.create_bucket(Bucket=bucket, CreateBucketConfiguration={"LocationConstraint": "us-east-2"})
     s3.put_object(Bucket=bucket, Key="reference/ticker_industry_map.json", Body=json.dumps(imap))
     s3.put_object(Bucket=bucket, Key=f"pipeline/{day}/step1_fundamentals_000000.json", Body=json.dumps({"stocks": universe}))
-    s3.put_object(Bucket=bucket, Key="reference/foreign_filer_fundamentals.json", Body=json.dumps({}))
     out = enrichment.handler(_step3_input(), None)
     trk = {s["symbol"]: s for s in out["tracked_stocks"]}["TRK"]
     assert trk["_pe_industry_median"] == 16 and trk["pe_industry_median"] == 16

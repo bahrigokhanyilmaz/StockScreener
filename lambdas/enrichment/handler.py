@@ -54,7 +54,7 @@ from analyst import parse_grades, parse_price_targets
 from valuation import (eps_ntm as compute_eps_ntm, est_lt_growth_cagr, est_lt_revenue_growth,
                        forward_peg, recompute_valuation, split_rows, thin_fields)
 from market_time import new_york_date
-from freshness import (EDGAR_MAX_AGE_DAYS, FOREIGN_FILE_MAX_AGE_DAYS, PRICE_MAX_AGE_DAYS, age_days,
+from freshness import (EDGAR_MAX_AGE_DAYS, PRICE_MAX_AGE_DAYS, age_days,
                        parse_day)
 
 # AWS
@@ -165,33 +165,6 @@ def fresh_prices(prices: dict, trading_date: str, today: str) -> dict:
         print(f"  WARN Polygon prices are from {trading_date} ({age} days old, limit {PRICE_MAX_AGE_DAYS}): not used")
         return {}
     return prices
-
-
-def load_foreign_filers(reference: dict, prices: dict, covered_symbols: set, today: str) -> list:
-    """
-    Foreign filers (20-F/6-K) from the monthly reference file, with a Polygon price and a
-    `period_end`. The file is ignored when it was generated more than FOREIGN_FILE_MAX_AGE_DAYS
-    (35) ago or has no `generated_at`; a stock is dropped when its latest filing period ended more
-    than EDGAR_MAX_AGE_DAYS (180) ago or is unknown. Stocks already in Step 1 are skipped.
-    """
-    generated = age_days(reference.get("generated_at"), today)
-    if generated is None or not 0 <= generated <= FOREIGN_FILE_MAX_AGE_DAYS:
-        print(f"  Foreign filer file generated {reference.get('generated_at')} "
-              f"(limit {FOREIGN_FILE_MAX_AGE_DAYS} days): not used")
-        return []
-    out = []
-    for stock in reference.get("stocks", []):
-        sym = stock.get("symbol", "")
-        if sym not in prices or sym in covered_symbols:
-            continue
-        end = stock.get("last_filing_date")
-        age = age_days(end, today)
-        if age is None or not 0 <= age <= EDGAR_MAX_AGE_DAYS:
-            continue
-        stock["period_end"] = str(parse_day(end))
-        stock["price"] = prices[sym]
-        out.append(stock)
-    return out
 
 
 def stamp_industry_as_of(stocks: list, price_date: str) -> None:
@@ -371,7 +344,12 @@ def local_prefilter(stocks: list, prices: dict) -> tuple[list, list, dict, dict,
         pe_threshold = stock.get("_pe_industry_median") or 50
         pe_passes = pe is not None and pe > 0 and pe < pe_threshold
         peg_passes = peg is not None and peg > 0 and peg < 1.0
-        pfcf_passes = pfcf is not None and pfcf > 0 and pfcf < 20
+        # P/FCF gate: an EDGAR FCF is only a cost gate here; the hard P/FCF filter uses FMP's FCF
+        # (Step 3 enrichment, Step 4, Step 7). A company whose filings carry no capex tag has no
+        # EDGAR FCF (APP, HRMY, TKO on 2026-12-01) and is passed on so FMP decides; a negative or
+        # zero EDGAR FCF, or P/FCF >= 20, still stops it.
+        fcf_ps = stock.get("fcf_per_share")
+        pfcf_passes = (pfcf is not None and 0 < pfcf < 20) or fcf_ps is None
 
         # Valuation gate: must pass at least one of P/E or PEG
         # PEG < 1.0 exempts from P/E check (growth justifies the multiple)
@@ -1176,21 +1154,9 @@ def handler(event, context):
     all_prices = fresh_prices(fetch_all_prices(polygon_key, trading_date), trading_date, business_date)
     print(f"  Got {len(all_prices)} prices (trading day {trading_date})")
 
-    # Load foreign filer fundamentals from monthly reference file
-    # These are 20-F/6-K filers not covered by the Frames API
+    # Foreign filers (20-F/40-F) come from Step 1 like every other company (built from their own
+    # filings and dated); there is no separate reference file.
     bucket = os.environ.get("RAW_DATA_BUCKET", "")
-    if bucket:
-        try:
-            s3_ref = boto3.client("s3")
-            ref_resp = s3_ref.get_object(Bucket=bucket, Key="reference/foreign_filer_fundamentals.json")
-            foreign = load_foreign_filers(json.loads(ref_resp["Body"].read()), all_prices,
-                                          {s.get("symbol") for s in passing}, business_date)
-            passing.extend(foreign)
-            if foreign:
-                print(f"  Loaded {len(foreign)} foreign filers from reference file")
-        except Exception as e:
-            print(f"  Note: No foreign filer reference file yet ({e})")
-
     # STAGE 2: Local P/E calculation + pre-filter (zero API calls)
     print(f"  Stage 2: Local P/E + industry-relative pre-filter...")
     candidates, all_enriched, industry_pe_median, industry_pe_q1, pe_source_by_industry = local_prefilter(passing, all_prices)

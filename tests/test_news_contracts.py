@@ -253,6 +253,10 @@ def test_api_fallback_drops_other_company_stories(dynamodb_table, monkeypatch, r
     import boto3
     monkeypatch.setattr(api, "dynamodb", boto3.resource("dynamodb", region_name="us-east-2"))
     monkeypatch.setattr(api, "TABLE_NAME", "stock-screener-data")
+    # The recorded feed is from 2026-11-20; freeze the clock there so the 14-day news window keeps
+    # it (the test failed on the real clock once the feed was older than 14 days).
+    from datetime import datetime, timezone
+    monkeypatch.setattr(api, "_now_utc", lambda: datetime(2026, 11, 22, 12, tzinfo=timezone.utc))
     dynamodb_table.put_item(Item={"PK": "STOCK#HLIO", "SK": "LATEST", "symbol": "HLIO", "company_name": HLIO_NAME})
     feed = _contract("tickertick_feed_HLIO.json")
     requests_mock.get("https://api.tickertick.com/feed", json=feed)

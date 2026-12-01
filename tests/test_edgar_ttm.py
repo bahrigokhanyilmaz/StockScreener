@@ -189,7 +189,7 @@ def test_icr_is_recovered_from_companyfacts_only_for_stocks_with_de_above_one(mo
         "InterestExpense": {"units": {"USD": [
             _e("10-Q", "2026-01-01", "2026-09-30", 16), _e("10-Q", "2025-01-01", "2025-09-30", 12),
             _e("10-K", "2025-01-01", "2025-12-31", 16)]}},
-        "CommonStockSharesOutstanding": {"units": {"shares": [{"end": "2026-09-30", "val": 100}]}}}}}
+        "CommonStockSharesOutstanding": {"units": {"shares": [{"end": "2026-09-30", "val": 100, "form": "10-Q"}]}}}}}
     prov = ep.EdgarProvider()
     prov._ticker_to_cik = {"LEV": 11, "LOW": 12}
     prov._latest_ends = {11: "2026-09-30", 12: "2026-09-30"}
@@ -229,7 +229,7 @@ def _backfill_fcf(monkeypatch, requests_mock, us_gaap):
     monkeypatch.setattr(ep.time, "sleep", lambda s: None)
     us_gaap = dict(us_gaap)
     us_gaap["NetIncomeLoss"] = {"units": {"USD": [_e("10-Q", "2026-01-01", "2026-09-30", 63)]}}
-    us_gaap["CommonStockSharesOutstanding"] = {"units": {"shares": [{"end": "2026-09-30", "val": 100}]}}
+    us_gaap["CommonStockSharesOutstanding"] = {"units": {"shares": [{"end": "2026-09-30", "val": 100, "form": "10-Q"}]}}
     prov = ep.EdgarProvider()
     prov._ticker_to_cik = {"AAA": 21}
     prov._latest_ends = {21: "2026-09-30"}
@@ -271,6 +271,7 @@ def _frames_fcf(monkeypatch, ocf, capex, shares=100):
     prov = ep.EdgarProvider()
     prov._ticker_to_cik = {"AAA": 31}
     prov._cik_to_company = {31: "Aaa Inc"}
+    prov._latest_ends = {31: "2026-09-30"}   # a frames-built company has a latest-quarter row
     frames = {"net_income": {31: 50}, "stockholders_equity": {31: 500}, "shares_outstanding": {31: shares},
               "operating_cash_flow": {31: ocf} if ocf is not None else {},
               "capex": {31: capex} if capex is not None else {}}
@@ -296,3 +297,27 @@ def test_frames_positive_capex_is_subtracted(monkeypatch):
 
 def test_frames_zero_ocf_is_a_value_not_a_gap(monkeypatch):
     assert _frames_fcf(monkeypatch, ocf=0, capex=50).fcf_per_share == pytest.approx(-0.5)   # old code: None
+
+
+
+@pytest.mark.regression
+def test_backfill_divides_by_the_records_own_share_count_not_another_class(monkeypatch, requests_mock):
+    """DUOL (2026-12-01): the backfill took the newest CommonStockSharesOutstanding at any date, one
+    share class (16.65M of 49.84M), so FCF per share was 3x FMP's while EPS used the full count."""
+    facts = {**_ytd_facts(OCF_TAG, 80, 60, 100), **_ytd_facts(CAPEX_TAG, 30, 20, 40)}   # FCF TTM = 70
+    facts["CommonStockSharesOutstanding"] = {"units": {"shares": [
+        {"end": "2026-09-30", "val": 100, "form": "10-Q"},
+        {"end": "2026-10-25", "val": 30, "form": "10-Q"}]}}                            # other class, later date
+    monkeypatch.setattr(ep, "_today", lambda: date(2026, 11, 22), raising=False)
+    monkeypatch.setattr(ep.time, "sleep", lambda s: None)
+    facts["NetIncomeLoss"] = {"units": {"USD": [_e("10-Q", "2026-01-01", "2026-09-30", 63)]}}
+    prov = ep.EdgarProvider()
+    prov._ticker_to_cik = {"AAA": 21}
+    prov._latest_ends = {21: "2026-09-30"}
+    requests_mock.get(re.compile(r"https://data.sec.gov/api/xbrl/companyfacts/CIK\d+\.json"),
+                      json={"facts": {"us-gaap": facts}})
+    stock = _stock("AAA", 0.5)
+    stock.fcf_per_share = None
+    stock._shares = 200                         # the count the frames path divided EPS by
+    prov._backfill_missing_from_companyfacts([stock])
+    assert stock.fcf_per_share == pytest.approx(70 / 200)      # base code: 70 / 30

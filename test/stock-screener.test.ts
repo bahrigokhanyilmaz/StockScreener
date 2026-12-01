@@ -140,3 +140,47 @@ test('Step 1 Lambda has a 15 minute timeout (frames + companyfacts recoveries 50
     Timeout: 900,
   });
 });
+
+function alertsTopicId(): string {
+  const topics = template.findResources('AWS::SNS::Topic');
+  return Object.keys(topics).find((k) => (topics[k] as any).Properties.TopicName === 'stock-screener-alerts')!;
+}
+
+test('a failed, timed-out or aborted pipeline run notifies the alerts topic', () => {
+  const alarms = template.findResources('AWS::CloudWatch::Alarm', {
+    Properties: { AlarmName: 'stock-screener-pipeline-failed' },
+  });
+  const props = (Object.values(alarms)[0] as any).Properties;
+  expect(props.Threshold).toBe(1);
+  expect(props.ComparisonOperator).toBe('GreaterThanOrEqualToThreshold');
+  expect(props.TreatMissingData).toBe('notBreaching');
+  expect(props.AlarmActions).toEqual([{ Ref: alertsTopicId() }]);
+  const metrics = props.Metrics.filter((m: any) => m.MetricStat).map((m: any) => m.MetricStat.Metric.MetricName).sort();
+  expect(metrics).toEqual(['ExecutionsAborted', 'ExecutionsFailed', 'ExecutionsTimedOut']);
+  for (const m of props.Metrics.filter((x: any) => x.MetricStat)) {
+    expect(m.MetricStat.Metric.Namespace).toBe('AWS/States');
+    expect(m.MetricStat.Metric.Dimensions[0].Name).toBe('StateMachineArn');
+  }
+});
+
+test('Step 1 duration alarm fires at 800 s and notifies the alerts topic', () => {
+  template.hasResourceProperties('AWS::CloudWatch::Alarm', {
+    AlarmName: 'stock-screener-step1-duration',
+    MetricName: 'Duration',
+    Namespace: 'AWS/Lambda',
+    Statistic: 'Maximum',
+    Threshold: 800000,
+    AlarmActions: [{ Ref: alertsTopicId() }],
+  });
+});
+
+test('a failed or timed-out monthly tag discovery notifies the alerts topic', () => {
+  template.hasResourceProperties('AWS::CloudWatch::Alarm', {
+    AlarmName: 'stock-screener-tag-discovery-failed',
+    MetricName: 'Errors',
+    Namespace: 'AWS/Lambda',
+    Threshold: 1,
+    ComparisonOperator: 'GreaterThanOrEqualToThreshold',
+    AlarmActions: [{ Ref: alertsTopicId() }],
+  });
+});

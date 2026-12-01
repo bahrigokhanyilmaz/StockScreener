@@ -11,8 +11,9 @@ Does NOT handle price data — that's the enrichment Lambda's job (Twelve Data).
 EDGAR API docs: https://www.sec.gov/edgar/sec-api-documentation
 """
 
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timezone
 from typing import Optional
 
@@ -80,16 +81,36 @@ def ttm_ending_at_latest(periods: list, rows: dict, annual, latest_end, shift_ye
 
 
 # Tags whose latest 10-Q/10-K period end defines "the company's latest reported quarter" in companyfacts.
-FACTS_PERIOD_TAGS = ("NetIncomeLoss", "Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax",
+FACTS_PERIOD_TAGS = ("NetIncomeLoss", "NetIncomeLossAvailableToCommonStockholdersBasic", "Revenues",
+                     "RevenueFromContractWithCustomerExcludingAssessedTax",
                      "OperatingIncomeLoss", "NetCashProvidedByUsedInOperatingActivities")
+# Annual reports: 10-K (domestic), 10-KT (transition), 20-F / 40-F (foreign private issuers).
+ANNUAL_FORMS = ("10-K", "10-KT", "20-F", "40-F")
+PERIODIC_FORMS = ("10-Q",) + ANNUAL_FORMS
+# Tag lists, in priority order. A company's value comes from ONE tag (the first that gives a value
+# for the period), never from quarters of different tags added together.
+# JLL tags quarterly net income only as NetIncomeLossAvailableToCommonStockholdersBasic (recorded
+# 2026-12-01); its NetIncomeLoss exists only in the 10-K.
+NET_INCOME_TAGS = ("NetIncomeLoss", "NetIncomeLossAvailableToCommonStockholdersBasic")
+REVENUE_TAGS = ("RevenueFromContractWithCustomerExcludingAssessedTax", "Revenues",
+                "RevenueFromContractWithCustomerIncludingAssessedTax")
+OPERATING_INCOME_TAGS = ("OperatingIncomeLoss",
+                         "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest")
+OPERATING_CF_TAGS = ("NetCashProvidedByUsedInOperatingActivities",
+                     "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations")
+# CXT, LNTH and PSIX report capex only as PaymentsForCapitalImprovements (recorded 2026-12-01).
+CAPEX_TAGS = ("PaymentsToAcquirePropertyPlantAndEquipment", "PaymentsToAcquireProductiveAssets",
+              "PaymentsForCapitalImprovements")
+INTEREST_EXPENSE_TAGS = ("InterestExpense", "InterestAndDebtExpense", "InterestPaidNet")
+EQUITY_TAGS = ("StockholdersEquity", "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest")
 
 
 def _facts_entries(facts: dict, tag: str, unit: str = "USD") -> list:
-    """10-K/10-Q duration entries of one tag since 2023, one per (start, end): the latest filing wins."""
+    """Periodic-report duration entries of one tag since 2023, one per (start, end): the latest filing wins."""
     units = facts.get("facts", {}).get("us-gaap", {}).get(tag, {}).get("units", {}).get(unit, [])
     latest = {}
     for u in units:
-        if (u.get("form") in ("10-K", "10-Q") and u.get("start") and u.get("end", "") >= "2023-01-01"
+        if (u.get("form") in PERIODIC_FORMS and u.get("start") and u.get("end", "") >= "2023-01-01"
                 and u.get("val") is not None):
             key = (u["start"], u["end"])
             if key not in latest or u.get("filed", "") >= latest[key].get("filed", ""):
@@ -98,7 +119,7 @@ def _facts_entries(facts: dict, tag: str, unit: str = "USD") -> list:
 
 
 def facts_latest_end(facts: dict):
-    """Newest period end the company reported in a 10-Q or 10-K (income and cash-flow tags), or None."""
+    """Newest period end the company reported in a periodic report (income and cash-flow tags), or None."""
     ends = [u["end"] for tag in FACTS_PERIOD_TAGS for u in _facts_entries(facts, tag)]
     return max(ends) if ends else None
 
@@ -115,26 +136,165 @@ def ttm_from_companyfacts(facts: dict, tag: str, unit: str, latest_end: str):
     """
     if not latest_end:
         return None
-    entries = _facts_entries(facts, tag, unit)
+    return ttm_from_entries(_facts_entries(facts, tag, unit), latest_end)
+
+
+def ttm_from_entries(entries: list, latest_end: str):
+    """The TTM rule of ttm_from_companyfacts applied to a list of duration entries."""
     def days(u):
         return _days_between(u["start"], u["end"])
-    current = [u for u in entries if abs(_days_between(u["end"], latest_end) or 0) <= 7 and days(u)]
+    def near(end, target, tolerance):
+        gap = _days_between(end, target)
+        return gap is not None and abs(gap) <= tolerance
+    current = [u for u in entries if near(u["end"], latest_end, 7) and days(u)]
     if not current:
         return None
-    annual_now = [u for u in current if 350 <= days(u) <= 380 and u["form"] == "10-K"]
+    annual_now = [u for u in current if 350 <= days(u) <= 380 and u["form"] in ANNUAL_FORMS]
     if annual_now:
         return annual_now[0]["val"]
     ytd = max(current, key=days)
     if days(ytd) < 60 or days(ytd) > 300:
         return None
-    annuals = [u for u in entries if 350 <= days(u) <= 380 and u["form"] == "10-K"
-               and abs(_days_between(u["end"], ytd["start"]) - 1) <= 7]
-    prior = [u for u in entries if abs(days(u) - days(ytd)) <= 7
-             and abs(_days_between(u["end"], ytd["end"]) - 365) <= 10]
+    def gap_is(first, second, expected, tolerance):
+        gap = _days_between(first, second)
+        return gap is not None and abs(gap - expected) <= tolerance
+    annuals = [u for u in entries if 350 <= days(u) <= 380 and u["form"] in ANNUAL_FORMS
+               and gap_is(u["end"], ytd["start"], 1, 7)]
+    prior = [u for u in entries if abs(days(u) - days(ytd)) <= 7 and gap_is(u["end"], ytd["end"], 365, 10)]
     if not annuals or not prior:
         return None
     return annuals[0]["val"] + ytd["val"] - prior[0]["val"]
 
+
+
+def first_ttm(facts: dict, tags, latest_end: str, unit: str = "USD"):
+    """
+    TTM ending at `latest_end`: from the first tag in `tags` that gives one on its own; else from the
+    tags' entries combined, one entry per exact (start, end) period, the earlier tag winning. The
+    combined case covers a company that files the same item under one tag in its 10-K and another in
+    its 10-Qs (CXT capex: PaymentsToAcquirePropertyPlantAndEquipment in the 10-K,
+    PaymentsForCapitalImprovements in the 10-Qs, recorded 2026-12-01). The period rules are the same
+    either way, so periods are never mixed.
+    """
+    if not latest_end:
+        return None
+    for tag in tags:
+        value = ttm_from_companyfacts(facts, tag, unit, latest_end)
+        if value is not None:
+            return value
+    combined = {}
+    for tag in tags:
+        for entry in _facts_entries(facts, tag, unit):
+            combined.setdefault((entry["start"], entry["end"]), entry)
+    return ttm_from_entries(list(combined.values()), latest_end)
+
+
+def instant_at(facts: dict, tag: str, end: str, unit: str = "USD", namespace: str = "us-gaap"):
+    """Balance-sheet (instant) value of `tag` dated within 7 days of `end`, latest filing wins, or None."""
+    units = facts.get("facts", {}).get(namespace, {}).get(tag, {}).get("units", {}).get(unit, [])
+    best = None
+    for u in units:
+        gap = _days_between(u.get("end"), end)
+        if (u.get("start") is None and gap is not None and abs(gap) <= 7 and u.get("val") is not None
+                and u.get("form") in PERIODIC_FORMS):
+            if best is None or u.get("filed", "") >= best.get("filed", ""):
+                best = u
+    return best["val"] if best else None
+
+
+def prior_period_end(facts: dict, latest_end: str):
+    """The company's own period end about one year before `latest_end` (its prior-year quarter), or None."""
+    ends = {u["end"] for tag in FACTS_PERIOD_TAGS for u in _facts_entries(facts, tag)}
+    best = None
+    for end in ends:
+        gap = _days_between(end, latest_end)
+        if gap is not None and abs(gap - 365) <= 10:
+            if best is None or abs(gap - 365) < abs(_days_between(best, latest_end) - 365):
+                best = end
+    return best
+
+
+def shares_at(facts: dict, latest_end: str):
+    """Shares outstanding at `latest_end`: the balance-sheet count, else the cover-page count filed with
+    that report, else diluted weighted-average shares for the period. None if none is dated there."""
+    value = instant_at(facts, "CommonStockSharesOutstanding", latest_end, unit="shares")
+    if value:
+        return value
+    # Cover-page count: dated on or up to 120 days after the period end (the filing date is later).
+    cover = facts.get("facts", {}).get("dei", {}).get("EntityCommonStockSharesOutstanding", {}) \
+        .get("units", {}).get("shares", [])
+    dated = []
+    for u in cover:
+        after = _days_between(latest_end, u.get("end"))
+        if u.get("val") and u.get("form") in PERIODIC_FORMS and after is not None and 0 <= after <= 120:
+            dated.append(u)
+    if dated:
+        return min(dated, key=lambda u: u["end"])["val"]
+    diluted = []
+    for u in _facts_entries(facts, "WeightedAverageNumberOfDilutedSharesOutstanding", "shares"):
+        gap = _days_between(u["end"], latest_end)
+        if gap is not None and abs(gap) <= 7:
+            diluted.append(u)
+    if not diluted:
+        return None
+    return max(diluted, key=lambda u: _days_between(u["start"], u["end"]) or 0)["val"]
+
+
+def values_from_companyfacts(facts: dict, latest_end: str) -> dict:
+    """
+    Every raw value _assemble needs, from one company's own filings, all ending at `latest_end`
+    (balance sheet dated at it, TTM ending at it, prior TTM ending one year earlier). USD only:
+    a filer that reports in another currency gets None (no FX conversion is done).
+    """
+    prior_end = prior_period_end(facts, latest_end)
+    equity = None
+    for tag in EQUITY_TAGS:
+        equity = instant_at(facts, tag, latest_end)
+        if equity is not None:
+            break
+    return {
+        "net_income": first_ttm(facts, NET_INCOME_TAGS, latest_end),
+        "revenue": first_ttm(facts, REVENUE_TAGS, latest_end),
+        "operating_income": first_ttm(facts, OPERATING_INCOME_TAGS, latest_end),
+        "operating_cash_flow": first_ttm(facts, OPERATING_CF_TAGS, latest_end),
+        "capex": first_ttm(facts, CAPEX_TAGS, latest_end),
+        "interest_expense": first_ttm(facts, INTEREST_EXPENSE_TAGS, latest_end),
+        "prev_net_income": first_ttm(facts, NET_INCOME_TAGS, prior_end) if prior_end else None,
+        "prev_revenue": first_ttm(facts, REVENUE_TAGS, prior_end) if prior_end else None,
+        "prev_operating_income": first_ttm(facts, OPERATING_INCOME_TAGS, prior_end) if prior_end else None,
+        "stockholders_equity": equity,
+        "liabilities": instant_at(facts, "Liabilities", latest_end),
+        "assets_current": instant_at(facts, "AssetsCurrent", latest_end),
+        "liabilities_current": instant_at(facts, "LiabilitiesCurrent", latest_end),
+        "inventory": instant_at(facts, "InventoryNet", latest_end),
+        "cash": instant_at(facts, "CashAndCashEquivalentsAtCarryingValue", latest_end),
+        "shares_outstanding": shares_at(facts, latest_end),
+    }
+
+
+# Periodic reports that carry XBRL financial statements (amendments included).
+INDEX_FORMS = {"10-Q", "10-K", "10-KT", "20-F", "40-F", "10-Q/A", "10-K/A", "20-F/A", "40-F/A"}
+
+
+def ciks_with_periodic_filings(form_idx: str, cutoff_ordinal: int) -> set:
+    """
+    CIKs that filed one of INDEX_FORMS on or after the cutoff date, from SEC's form.idx text
+    (fixed-width: form type first, then company name, CIK, date filed, file name).
+    """
+    out = set()
+    for line in form_idx.splitlines():
+        form = line[:12].strip()
+        if form not in INDEX_FORMS:
+            continue
+        parts = line.split()
+        try:
+            filed = date.fromisoformat(parts[-2]).toordinal()
+            cik = int(parts[-3])
+        except (ValueError, IndexError):
+            continue
+        if filed >= cutoff_ordinal:
+            out.add(cik)
+    return out
 
 class EdgarProvider(DataProvider):
     """
@@ -147,6 +307,7 @@ class EdgarProvider(DataProvider):
 
     EDGAR_BASE_URL = "https://data.sec.gov/api/xbrl/frames"
     TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
+    TICKERS_EXCHANGE_URL = "https://www.sec.gov/files/company_tickers_exchange.json"
 
     # A TTM is accepted only when its four quarters end one after another (a quarter is 91 days,
     # 52/53-week calendars give 84-98) and the newest one ends within TTM_LATEST_END_TOLERANCE_DAYS
@@ -161,32 +322,6 @@ class EdgarProvider(DataProvider):
         "User-Agent": "stock-screener-app bahrigokhanyilmaz@gmail.com",
         "Accept-Encoding": "gzip, deflate",
     }
-
-    # Metrics we fetch from the Frames API
-    # Format: (XBRL tag, unit, is_instant)
-    # Duration (income statement): CY{year}
-    # Instant (balance sheet): CY{year}Q4I
-    FRAME_METRICS = {
-        "net_income": ("NetIncomeLoss", "USD", False),
-        "revenue": ("RevenueFromContractWithCustomerExcludingAssessedTax", "USD", False),
-        "operating_income": ("OperatingIncomeLoss", "USD", False),
-        "operating_cash_flow": ("NetCashProvidedByUsedInOperatingActivities", "USD", False),
-        "capex": ("PaymentsToAcquirePropertyPlantAndEquipment", "USD", False),
-        "stockholders_equity": ("StockholdersEquity", "USD", True),
-        "long_term_debt": ("LongTermDebt", "USD", True),
-        "assets_current": ("AssetsCurrent", "USD", True),
-        "liabilities_current": ("LiabilitiesCurrent", "USD", True),
-        "shares_outstanding": ("CommonStockSharesOutstanding", "shares", True),
-        "inventory": ("InventoryNet", "USD", True),
-        "cash": ("CashAndCashEquivalentsAtCarryingValue", "USD", True),
-    }
-
-    # Alternative revenue tags (companies use different XBRL tags)
-    REVENUE_ALTERNATIVES = [
-        "RevenueFromContractWithCustomerExcludingAssessedTax",
-        "Revenues",
-        "SalesRevenueNet",
-    ]
 
     def __init__(self, fiscal_year: int = 2025, min_market_cap: float = 300_000_000, **kwargs):
         """
@@ -206,6 +341,9 @@ class EdgarProvider(DataProvider):
         self.stale_excluded: dict = {}            # reason -> count of stocks dropped for an old or missing period end
         self.ttm_stats: dict = {}                 # per metric: companies by TTM source (see _build_ttm)
         self.backfill_stats: dict = {}            # companyfacts recoveries by field (see backfill)
+        self.off_frame_stats: dict = {}           # companies built from their own filings (see _build_from_companyfacts)
+        self._rate_lock = threading.Lock()
+        self._request_times: list = []
 
     @property
     def name(self) -> str:
@@ -231,8 +369,12 @@ class EdgarProvider(DataProvider):
             cik = entry["cik_str"]
             title = entry["title"]
             self._ticker_to_cik[ticker] = cik
-            self._cik_to_ticker[cik] = ticker
-            self._cik_to_company[cik] = title
+            # SEC lists a company's main common stock first and its preferreds, warrants and notes
+            # after it. Keep the first: the old "last wins" mapped Alphabet to GOOGM, Meta to METAM,
+            # Bank of America to BML-PJ, AMG to MGRB and Dave to DAVEW (1,419 companies on
+            # 2026-12-01), so those were priced with the other security's quote.
+            self._cik_to_ticker.setdefault(cik, ticker)
+            self._cik_to_company.setdefault(cik, title)
 
         print(f"  Loaded {len(self._ticker_to_cik)} ticker mappings")
 
@@ -311,21 +453,37 @@ class EdgarProvider(DataProvider):
         jobs = [(tag, frame) for frame in frames for tag in tags]
         with ThreadPoolExecutor(max_workers=4) as pool:
             fetched = list(pool.map(lambda job: self._frame_rows(job[0], "USD", job[1], record_latest=False), jobs))
-        by_frame = {frame: {} for frame in frames}
+        by_tag = {tag: {frame: {} for frame in frames} for tag in tags}
         for (tag, frame), got in zip(jobs, fetched):
             self._record_latest_ends(frame, got)
-            for cik, row in got.items():
-                by_frame[frame].setdefault(cik, row)
-        rows = {key: by_frame[f"CY{key[0]}Q{key[1]}"] for key in wanted}
-        annual = by_frame[f"CY{q4_year}"]
-        ciks = set(annual)
-        for merged in rows.values():
-            ciks.update(merged)
+            by_tag[tag][frame] = got
+        ciks = set()
+        for frames_of_tag in by_tag.values():
+            for got in frames_of_tag.values():
+                ciks.update(got)
         result, stats = {}, {"direct": 0, "derived_q4": 0, "missing": 0, "misaligned": 0}
         for cik in ciks:
-            value, source = ttm_ending_at_latest(
-                periods, {key: rows[key].get(cik) for key in rows}, annual.get(cik),
-                self._latest_ends.get(cik), shift_years)
+            # Prefer one tag (the first whose own quarters give a TTM). Otherwise combine the tags,
+            # one row per frame with the earlier tag winning (a company may file one item under
+            # different tags in its 10-K and 10-Qs). ttm_ending_at_latest checks the period chain
+            # either way, so periods are never mixed.
+            value, source = None, "missing"
+            candidates = [by_tag[tag] for tag in tags]
+            if len(tags) > 1:
+                merged = {frame: {} for frame in frames}
+                for frames_of_tag in candidates:
+                    for frame, got in frames_of_tag.items():
+                        if cik in got:
+                            merged[frame].setdefault(cik, got[cik])
+                candidates.append(merged)
+            for frames_of_tag in candidates:
+                rows = {key: frames_of_tag[f"CY{key[0]}Q{key[1]}"].get(cik) for key in wanted}
+                annual = frames_of_tag[f"CY{q4_year}"].get(cik)
+                if annual is None and not any(rows.values()):
+                    continue
+                value, source = ttm_ending_at_latest(periods, rows, annual, self._latest_ends.get(cik), shift_years)
+                if value is not None:
+                    break
             if cik in self._latest_ends:      # stats describe companies with a latest-quarter row
                 stats[source] += 1
             if value is not None:
@@ -358,47 +516,7 @@ class EdgarProvider(DataProvider):
         # Then validate which ones have adequate EDGAR coverage.
         # TTM = sum of most recent 4 quarters with data.
 
-        income_tags = {
-            "net_income": "NetIncomeLoss",
-        }
-
-        # Operating income needs multi-tag merge
-        # Some companies don't report OperatingIncomeLoss but report pre-tax income
-        OPERATING_INCOME_TAGS = [
-            "OperatingIncomeLoss",  # Primary: true operating income
-            "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
-            # Fallback: pre-tax income (includes non-operating items but covers 90% of gap)
-        ]
-
-        # Operating cash flow needs multi-tag merge
-        # Companies with discontinued operations only report the ContinuingOperations variant
-        OPERATING_CF_TAGS = [
-            "NetCashProvidedByUsedInOperatingActivities",  # Primary (most common)
-            "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations",
-            # Fallback: continuing operations variant
-        ]
-
-        # Capex needs multi-tag merge (like revenue and interest expense)
-        # Financial/service companies use PaymentsToAcquireProductiveAssets instead of PP&E
-        CAPEX_TAGS = [
-            "PaymentsToAcquirePropertyPlantAndEquipment",  # Most common (mfg, tech)
-            "PaymentsToAcquireProductiveAssets",            # Financial/service companies (EZPW, etc.)
-        ]
-
-        # Interest expense needs multi-tag merge (like revenue)
-        INTEREST_EXPENSE_TAGS = [
-            "InterestExpense",          # Total interest (most comprehensive)
-            "InterestAndDebtExpense",   # Same concept, alternative name
-            "InterestPaidNet",          # Cash-basis equivalent (acceptable proxy)
-        ]
-
-        # Revenue needs multiple tags merged — handled separately below
-        REVENUE_TAGS_FOR_TTM = [
-            "RevenueFromContractWithCustomerExcludingAssessedTax",
-            "Revenues",
-            "RevenueFromContractWithCustomerIncludingAssessedTax",
-            # Retailers/telecom that include sales tax in top-line revenue
-        ]
+        # Tag lists are module constants (NET_INCOME_TAGS, REVENUE_TAGS, ...), shared with companyfacts.
 
         # Determine latest available quarter with adequate coverage
         # by testing NetIncomeLoss frames from newest to oldest
@@ -450,15 +568,15 @@ class EdgarProvider(DataProvider):
         # Every TTM ends at the company's latest reported quarter (see _build_ttm). A company
         # whose quarters cannot be assembled for that period gets no value here; the
         # companyfacts backfill may recover it, otherwise the field stays None (Missing Data = FAIL).
-        all_data["net_income"] = self._build_ttm("net_income", ["NetIncomeLoss"])
-        all_data["revenue"] = self._build_ttm("revenue", REVENUE_TAGS_FOR_TTM)
+        all_data["net_income"] = self._build_ttm("net_income", NET_INCOME_TAGS)
+        all_data["revenue"] = self._build_ttm("revenue", REVENUE_TAGS)
         all_data["interest_expense"] = self._build_ttm("interest_expense", INTEREST_EXPENSE_TAGS)
         all_data["capex"] = self._build_ttm("capex", CAPEX_TAGS)
         all_data["operating_income"] = self._build_ttm("operating_income", OPERATING_INCOME_TAGS)
         all_data["operating_cash_flow"] = self._build_ttm("operating_cash_flow", OPERATING_CF_TAGS)
         # Prior TTM for YoY growth: the same derivation, one year earlier
-        for metric_name, xbrl_tags in [("net_income", ["NetIncomeLoss"]),
-                                        ("revenue", REVENUE_TAGS_FOR_TTM),
+        for metric_name, xbrl_tags in [("net_income", NET_INCOME_TAGS),
+                                        ("revenue", REVENUE_TAGS),
                                         ("operating_income", OPERATING_INCOME_TAGS)]:
             all_data[f"prev_{metric_name}"] = self._build_ttm(f"prev_{metric_name}", xbrl_tags, shift_years=1)
         # =============================================
@@ -511,152 +629,83 @@ class EdgarProvider(DataProvider):
 
     def get_stock_universe(self) -> list[str]:
         """
-        Return all tickers that have financial data in EDGAR.
+        Every NYSE/Nasdaq-listed company that filed a periodic report (10-Q, 10-K, 10-KT, 20-F,
+        40-F, or an amendment) in the last EDGAR_MAX_AGE_DAYS days, one ticker per company.
 
-        Discovers the latest quarter with adequate coverage dynamically,
-        then returns all companies that reported Net Income in that quarter.
+        Source: SEC's quarterly form index (one file per calendar quarter, current and previous
+        two) and SEC's ticker-exchange list. The old universe was "companies with a NetIncomeLoss
+        row in the latest calendar-quarter frame", which left out every company whose latest
+        quarter was a fiscal Q4 (filed in a 10-K), whose quarter SEC filed under an earlier
+        calendar frame, or that tags net income differently (MU, QCOM, TEL, DLB, CNM, MDT, SHOE,
+        JLL on 2026-11-30). Raises ProviderError when the index cannot be read, so a run never
+        silently uses a smaller universe.
         """
         self._load_ticker_mapping()
-
-        # Determine latest quarter with coverage (same logic as _fetch_all_frames)
         today = _today()
-        y, q = today.year, ((today.month - 1) // 3)
-        if q == 0:
-            y -= 1
-            q = 4
-        # Try up to 4 candidates
-        latest_q = None
-        for _ in range(4):
-            candidate = f"CY{y}Q{q}"
-            test_data = self._fetch_frame("NetIncomeLoss", "USD", False, quarter=candidate)
-            if len(test_data) >= 4000:
-                latest_q = candidate
-                break
-            q -= 1
-            if q == 0:
-                q = 4
-                y -= 1
-            import time as _time
-            _time.sleep(0.1)
-
-        if not latest_q:
-            latest_q = f"CY{today.year}Q{max(1, (today.month - 1) // 3)}"
-
-        # Fetch net income frame to identify universe
-        net_income_data = self._fetch_frame("NetIncomeLoss", "USD", False, quarter=latest_q)
-
-        # Map CIKs back to tickers
-        symbols = []
-        for cik in net_income_data:
+        cutoff = today.toordinal() - EDGAR_MAX_AGE_DAYS
+        fresh = set()
+        for year, quarter in self._index_quarters(today):
+            url = f"https://www.sec.gov/Archives/edgar/full-index/{year}/QTR{quarter}/form.idx"
+            resp = http_requests.get(url, headers=self.HEADERS, timeout=120)
+            if resp.status_code == 404 and (year, quarter) == self._index_quarters(today)[0]:
+                continue        # the new quarter's index may not exist yet on its first day
+            if resp.status_code != 200:
+                raise ProviderError(f"SEC form index {year} QTR{quarter}: HTTP {resp.status_code}")
+            fresh |= ciks_with_periodic_filings(resp.text, cutoff)
+        listed = self._listed_tickers()
+        symbols = set()
+        for cik in fresh:
             ticker = self._cik_to_ticker.get(cik)
+            if ticker not in listed.get(cik, ()):
+                ticker = next(iter(listed.get(cik, ())), None)      # first listed, in SEC's order
             if ticker:
-                symbols.append(ticker)
-
-        print(f"  Universe: {len(symbols)} stocks with {latest_q} data")
+                symbols.add(ticker)
+        print(f"  Universe: {len(symbols)} NYSE/Nasdaq companies with a periodic report filed since "
+              f"{date.fromordinal(cutoff)} ({len(fresh)} filers)")
+        if not symbols:
+            raise ProviderError("SEC form index gave an empty universe")
         return sorted(symbols)
+
+    @staticmethod
+    def _index_quarters(today: date) -> list:
+        """(year, quarter) of the current calendar quarter and the two before it, newest first."""
+        year, quarter = today.year, (today.month - 1) // 3 + 1
+        out = []
+        for _ in range(3):
+            out.append((year, quarter))
+            quarter -= 1
+            if quarter == 0:
+                year, quarter = year - 1, 4
+        return out
+
+    def _listed_tickers(self) -> dict:
+        """CIK -> clean NYSE/Nasdaq tickers (no '-', '/', '+', '.', at most 5 letters), in SEC's list order."""
+        resp = http_requests.get(self.TICKERS_EXCHANGE_URL, headers=self.HEADERS, timeout=30)
+        if resp.status_code != 200:
+            raise ProviderError(f"SEC ticker-exchange list: HTTP {resp.status_code}")
+        data = resp.json()
+        fields = data["fields"]
+        listed = {}
+        for row in data["data"]:
+            entry = dict(zip(fields, row))
+            ticker = entry.get("ticker") or ""
+            if (entry.get("exchange") in ("NYSE", "Nasdaq") and len(ticker) <= 5
+                    and not any(c in ticker for c in "-/+.")):
+                listed.setdefault(entry["cik"], []).append(ticker)
+        return listed
 
     def get_fundamentals(self, symbol: str) -> Optional[StockFundamentals]:
         """
-        Get fundamentals for a single stock.
-
-        Note: This is less efficient than get_fundamentals_batch() because
-        EDGAR's Frames API is designed for bulk retrieval. For single stocks,
-        we'd need to use the per-company endpoint (companyfacts).
-
-        For the pipeline, always prefer get_fundamentals_batch().
+        One stock from its own filings (companyfacts), with the same rules as the batch path:
+        values end at its latest periodic report, `period_end` is set, and data older than
+        EDGAR_MAX_AGE_DAYS is not returned. The pipeline uses get_fundamentals_batch().
         """
         self._load_ticker_mapping()
         cik = self._ticker_to_cik.get(symbol)
         if not cik:
             return None
-
-        # For single stock, fetch from companyfacts endpoint
-        cik_padded = str(cik).zfill(10)
-        url = f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik_padded}.json"
-
-        try:
-            response = http_requests.get(url, headers=self.HEADERS, timeout=30)
-            if response.status_code != 200:
-                return None
-
-            facts = response.json()
-            us_gaap = facts.get("facts", {}).get("us-gaap", {})
-
-            # Extract latest annual values
-            def get_latest_annual(tag, unit="USD"):
-                if tag not in us_gaap:
-                    return None
-                values = us_gaap[tag].get("units", {}).get(unit, [])
-                annual = [v for v in values if v.get("form") == "10-K"]
-                return annual[-1]["val"] if annual else None
-
-            net_income = get_latest_annual("NetIncomeLoss")
-            equity = get_latest_annual("StockholdersEquity")
-            debt = get_latest_annual("LongTermDebt")
-            assets_current = get_latest_annual("AssetsCurrent")
-            liabilities_current = get_latest_annual("LiabilitiesCurrent")
-            shares = get_latest_annual("CommonStockSharesOutstanding", "shares")
-            operating_income = get_latest_annual("OperatingIncomeLoss")
-            inventory = get_latest_annual("InventoryNet")
-
-            # Try multiple revenue tags
-            revenue = None
-            for rev_tag in self.REVENUE_ALTERNATIVES:
-                revenue = get_latest_annual(rev_tag)
-                if revenue:
-                    break
-
-            # Calculate ratios
-            eps = net_income / shares if net_income and shares and shares > 0 else None
-            debt_to_equity = debt / equity if debt and equity and equity > 0 else None
-            current_ratio = assets_current / liabilities_current if assets_current and liabilities_current and liabilities_current > 0 else None
-            quick_ratio = ((assets_current or 0) - (inventory or 0)) / liabilities_current if assets_current and liabilities_current and liabilities_current > 0 else None
-            operating_margin = operating_income / revenue if operating_income and revenue and revenue > 0 else None
-            net_margin = net_income / revenue if net_income and revenue and revenue > 0 else None
-
-            return StockFundamentals(
-                symbol=symbol,
-                company_name=self._cik_to_company.get(cik, ""),
-                sector="",  # EDGAR doesn't provide sector (we'd add from NASDAQ file)
-                industry="",
-                market_cap=None,  # Needs price data (separate source)
-                price=None,  # Needs price data
-                exchange="",
-                pe_ratio=None,  # Needs price / EPS
-                forward_pe=None,
-                peg_ratio=None,  # Needs growth + PE
-                price_to_fcf=None,  # Needs price
-                price_to_book=None,
-                price_to_sales=None,
-                ev_to_ebitda=None,
-                debt_to_equity=debt_to_equity,
-                quick_ratio=quick_ratio,
-                current_ratio=current_ratio,
-                operating_margin=operating_margin,
-                net_profit_margin=net_margin,
-                gross_margin=None,
-                return_on_equity=net_income / equity if net_income and equity and equity > 0 else None,
-                eps_growth_yoy=None,  # Needs prior year comparison
-                revenue_growth_yoy=None,
-                operating_income_growth_yoy=None,
-                revenue_growth_qoq=None,
-                earnings_growth_qoq=None,
-                estimated_lt_growth=None,
-                analyst_recommendation=None,
-                analyst_target_price=None,
-                target_price_upside=None,
-                institutional_ownership=None,
-                institutional_transactions=None,
-                eps=eps,
-                revenue_per_share=revenue / shares if revenue and shares and shares > 0 else None,
-                fcf_per_share=None,
-                dividend_yield=None,
-                payout_ratio=None,
-            )
-
-        except Exception as e:
-            print(f"  Warning: EDGAR error for {symbol}: {e}")
-            return None
+        built = self._apply_period_end(self._build_from_companyfacts([(symbol, cik)]))
+        return built[0] if built else None
 
     def get_fundamentals_batch(self, symbols: list[str]) -> list[StockFundamentals]:
         """
@@ -678,123 +727,24 @@ class EdgarProvider(DataProvider):
             if cik:
                 requested_ciks[cik] = symbol
 
-        # Assemble per-company fundamentals
-        results = []
+        # Assemble per-company fundamentals. A company with no row in the latest-quarter frame
+        # (its latest quarter is a fiscal Q4 filed in a 10-K, SEC filed it under an earlier calendar
+        # quarter, or it files a 20-F/40-F) is built from its own filings instead, so its values end
+        # at its real latest period and never mix periods from the bulk frames.
+        results, off_frame = [], []
         for cik, symbol in requested_ciks.items():
-            net_income = all_frames.get("net_income", {}).get(cik)
-            revenue = all_frames.get("revenue", {}).get(cik)
-            operating_income = all_frames.get("operating_income", {}).get(cik)
-            operating_cf = all_frames.get("operating_cash_flow", {}).get(cik)
-            capex = all_frames.get("capex", {}).get(cik)
-            equity = all_frames.get("stockholders_equity", {}).get(cik)
-            liabilities = all_frames.get("liabilities", {}).get(cik)
-            assets_current = all_frames.get("assets_current", {}).get(cik)
-            liabilities_current = all_frames.get("liabilities_current", {}).get(cik)
-            shares = all_frames.get("shares_outstanding", {}).get(cik)
-            inventory = all_frames.get("inventory", {}).get(cik)
-            interest_expense = all_frames.get("interest_expense", {}).get(cik)
-
-            # Prior year data for growth calculations
-            prev_net_income = all_frames.get("prev_net_income", {}).get(cik)
-            prev_revenue = all_frames.get("prev_revenue", {}).get(cik)
-
-            # Need at least net income and equity to be useful
-            if net_income is None and equity is None:
+            if cik not in self._latest_ends:
+                off_frame.append((symbol, cik))
                 continue
-
-            # Calculate ratios
-            eps = net_income / shares if net_income and shares and shares > 0 else None
-            # D/E: (Total Liabilities - Current Liabilities) / Equity
-            # Uses broadest tags (4,800+ coverage) instead of specific LongTermDebt (1,600)
-            noncurrent_liabilities = None
-            if liabilities is not None and liabilities_current is not None:
-                noncurrent_liabilities = liabilities - liabilities_current
-            debt_to_equity = noncurrent_liabilities / equity if noncurrent_liabilities is not None and equity and equity > 0 else None
-            current_ratio = assets_current / liabilities_current if assets_current and liabilities_current and liabilities_current > 0 else None
-            quick_ratio = ((assets_current or 0) - (inventory or 0)) / liabilities_current if assets_current and liabilities_current and liabilities_current > 0 else None
-            operating_margin = operating_income / revenue if operating_income and revenue and revenue > 0 else None
-            net_margin = net_income / revenue if net_income and revenue and revenue > 0 else None
-            roe = net_income / equity if net_income and equity and equity > 0 else None
-
-            # Growth (calculated locally from prior year comparison)
-            eps_growth = None
-            if net_income and prev_net_income and shares and shares > 0 and prev_net_income != 0:
-                prev_eps = prev_net_income / shares
-                curr_eps = net_income / shares
-                if prev_eps > 0:
-                    eps_growth = (curr_eps - prev_eps) / prev_eps
-
-            revenue_growth = None
-            if revenue and prev_revenue and prev_revenue > 0:
-                revenue_growth = (revenue - prev_revenue) / prev_revenue
-
-            # Operating income growth YoY
-            prev_operating_income = all_frames.get("prev_operating_income", {}).get(cik)
-            operating_income_growth = None
-            if operating_income and prev_operating_income and prev_operating_income > 0:
-                operating_income_growth = (operating_income - prev_operating_income) / prev_operating_income
-
-            # Free cash flow per share (operating cash flow - capex) / shares
-            # A missing capex is not zero: without it FCF is None (Missing Data = FAIL). A capex
-            # row of 0 is a reported zero and is used. Companyfacts recovers the rest (see backfill).
-            fcf_per_share = None
-            if operating_cf is not None and capex is not None and shares and shares > 0:
-                fcf = operating_cf - capex  # capex is positive in EDGAR
-                fcf_per_share = fcf / shares
-
-            # Interest Coverage Ratio: Operating Income / Interest Expense
-            # Measures how easily a company can pay interest on its debt.
-            # > 3.0 = comfortable, > 5.0 = strong, < 1.0 = can't cover interest
-            interest_coverage = None
-            if operating_income and interest_expense and interest_expense > 0:
-                interest_coverage = operating_income / interest_expense
-
-            stock = StockFundamentals(
-                symbol=symbol,
-                company_name=self._cik_to_company.get(cik, ""),
-                sector="",
-                industry="",
-                market_cap=None,
-                price=None,
-                exchange="",
-                pe_ratio=None,  # Filled by enrichment (Price / EPS)
-                forward_pe=None,  # Requires analyst estimates (FMP, filled in Step 3)
-                peg_ratio=None,  # Filled by enrichment (P/E / growth)
-                price_to_fcf=None,  # Filled by enrichment (Price / FCF per share)
-                price_to_book=None,
-                price_to_sales=None,
-                ev_to_ebitda=None,
-                debt_to_equity=debt_to_equity,
-                quick_ratio=quick_ratio,
-                current_ratio=current_ratio,
-                interest_coverage_ratio=interest_coverage,
-                operating_margin=operating_margin,
-                net_profit_margin=net_margin,
-                gross_margin=None,
-                return_on_equity=roe,
-                eps_growth_yoy=eps_growth,
-                revenue_growth_yoy=revenue_growth,
-                operating_income_growth_yoy=operating_income_growth,
-                revenue_growth_qoq=None,
-                earnings_growth_qoq=None,
-                estimated_lt_growth=None,  # Requires analyst estimates (FMP, filled in Step 3)
-                analyst_recommendation=None,
-                analyst_target_price=None,
-                target_price_upside=None,  # Requires analyst target (FMP, filled in Step 3)
-                institutional_ownership=None,
-                institutional_transactions=None,
-                eps=eps,
-                revenue_per_share=revenue / shares if revenue and shares and shares > 0 else None,
-                fcf_per_share=fcf_per_share,
-                dividend_yield=None,
-                payout_ratio=None,
-            )
-            results.append(stock)
+            stock = self._assemble(symbol, cik, {key: rows.get(cik) for key, rows in all_frames.items()})
+            if stock is not None:
+                results.append(stock)
 
         print(f"  Built fundamentals for {len(results)}/{len(symbols)} stocks")
 
         # Backfill stocks with missing metrics from non-standard fiscal years
         self._backfill_missing_from_companyfacts(results)
+        results.extend(self._build_from_companyfacts(off_frame))
         # Every stock carries the end date of its latest quarter; fundamentals older than
         # EDGAR_MAX_AGE_DAYS (or undated) are not passed on as current.
         results = self._apply_period_end(results)
@@ -821,6 +771,188 @@ class EdgarProvider(DataProvider):
                 print(f"    {label:<12s}: {has_data:>5d}/{total} ({pct:.1f}%){flag}")
 
         return results
+
+    COMPANYFACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json"
+
+    def _fetch_companyfacts(self, cik: int) -> dict:
+        """One company's companyfacts JSON, at most 9 requests per second across threads (SEC allows 10); {} on failure."""
+        with self._rate_lock:
+            now = time.time()
+            while self._request_times and now - self._request_times[0] > 1.0:
+                self._request_times.pop(0)
+            if len(self._request_times) >= 9:
+                wait = 1.0 - (now - self._request_times[0])
+                if wait > 0:
+                    time.sleep(wait)
+            self._request_times.append(time.time())
+        try:
+            resp = http_requests.get(self.COMPANYFACTS_URL.format(cik=cik), headers=self.HEADERS, timeout=15)
+            if resp.status_code == 200:
+                return resp.json()
+        except Exception:
+            pass
+        return {}
+
+    def _build_from_companyfacts(self, pairs: list) -> list:
+        """
+        Build companies that have no row in the latest-quarter frame from their own filings: every
+        value ends at the company's latest periodic report (facts_latest_end), so a fiscal-Q4 10-K,
+        a quarter SEC filed under an earlier calendar frame, or a 20-F/40-F is used as it is.
+        `period_end` is that date; _apply_period_end then drops it if it is too old.
+        """
+        self.off_frame_stats = {"needed": len(pairs), "built": 0, "no_facts": 0, "no_period": 0, "no_core_values": 0}
+        if not pairs:
+            return []
+        print(f"  Off-frame build: {len(pairs)} companies from their own filings (companyfacts)...")
+        lock = threading.Lock()
+
+        def build(pair):
+            symbol, cik = pair
+            facts = self._fetch_companyfacts(cik)
+            if not facts:
+                return "no_facts", None
+            latest_end = facts_latest_end(facts)
+            if not latest_end:
+                return "no_period", None
+            stock = self._assemble(symbol, cik, values_from_companyfacts(facts, latest_end))
+            if stock is None:
+                return "no_core_values", None
+            stock.period_end = latest_end
+            return "built", stock
+
+        built = []
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for future in as_completed([pool.submit(build, pair) for pair in pairs]):
+                try:
+                    outcome, stock = future.result()
+                except Exception:
+                    outcome, stock = "no_facts", None
+                with lock:
+                    self.off_frame_stats[outcome] += 1
+                if stock is not None:
+                    built.append(stock)
+        built.sort(key=lambda st: st.symbol)
+        print(f"  Off-frame build: {self.off_frame_stats}")
+        return built
+
+    def _assemble(self, symbol: str, cik: int, v: dict):
+        """
+        One company's StockFundamentals from raw TTM, balance-sheet and share values (keys as in
+        _fetch_all_frames). Both sources use it: the bulk frames and the company's own filings
+        (companyfacts), so ratios are computed one way. None when net income and equity are both missing.
+        """
+        net_income = v.get("net_income")
+        revenue = v.get("revenue")
+        operating_income = v.get("operating_income")
+        operating_cf = v.get("operating_cash_flow")
+        capex = v.get("capex")
+        equity = v.get("stockholders_equity")
+        liabilities = v.get("liabilities")
+        assets_current = v.get("assets_current")
+        liabilities_current = v.get("liabilities_current")
+        shares = v.get("shares_outstanding")
+        inventory = v.get("inventory")
+        interest_expense = v.get("interest_expense")
+
+        # Prior year data for growth calculations
+        prev_net_income = v.get("prev_net_income")
+        prev_revenue = v.get("prev_revenue")
+
+        # Need at least net income and equity to be useful
+        if net_income is None and equity is None:
+            return None
+
+        # Calculate ratios
+        eps = net_income / shares if net_income is not None and shares and shares > 0 else None
+        # D/E: (Total Liabilities - Current Liabilities) / Equity
+        # Uses broadest tags (4,800+ coverage) instead of specific LongTermDebt (1,600)
+        noncurrent_liabilities = None
+        if liabilities is not None and liabilities_current is not None:
+            noncurrent_liabilities = liabilities - liabilities_current
+        debt_to_equity = noncurrent_liabilities / equity if noncurrent_liabilities is not None and equity and equity > 0 else None
+        current_ratio = assets_current / liabilities_current if assets_current and liabilities_current and liabilities_current > 0 else None
+        quick_ratio = ((assets_current or 0) - (inventory or 0)) / liabilities_current if assets_current and liabilities_current and liabilities_current > 0 else None
+        operating_margin = operating_income / revenue if operating_income is not None and revenue and revenue > 0 else None
+        net_margin = net_income / revenue if net_income is not None and revenue and revenue > 0 else None
+        roe = net_income / equity if net_income is not None and equity and equity > 0 else None
+
+        # Growth (calculated locally from prior year comparison)
+        eps_growth = None
+        if net_income and prev_net_income and shares and shares > 0 and prev_net_income != 0:
+            prev_eps = prev_net_income / shares
+            curr_eps = net_income / shares
+            if prev_eps > 0:
+                eps_growth = (curr_eps - prev_eps) / prev_eps
+
+        revenue_growth = None
+        if revenue and prev_revenue and prev_revenue > 0:
+            revenue_growth = (revenue - prev_revenue) / prev_revenue
+
+        # Operating income growth YoY
+        prev_operating_income = v.get("prev_operating_income")
+        operating_income_growth = None
+        if operating_income and prev_operating_income and prev_operating_income > 0:
+            operating_income_growth = (operating_income - prev_operating_income) / prev_operating_income
+
+        # Free cash flow per share (operating cash flow - capex) / shares
+        # A missing capex is not zero: without it FCF is None (Missing Data = FAIL). A capex
+        # row of 0 is a reported zero and is used. Companyfacts recovers the rest (see backfill).
+        fcf_per_share = None
+        if operating_cf is not None and capex is not None and shares and shares > 0:
+            fcf = operating_cf - capex  # capex is positive in EDGAR
+            fcf_per_share = fcf / shares
+
+        # Interest Coverage Ratio: Operating Income / Interest Expense
+        # Measures how easily a company can pay interest on its debt.
+        # > 3.0 = comfortable, > 5.0 = strong, < 1.0 = can't cover interest
+        interest_coverage = None
+        if operating_income is not None and interest_expense and interest_expense > 0:
+            interest_coverage = operating_income / interest_expense
+
+        stock = StockFundamentals(
+            symbol=symbol,
+            company_name=self._cik_to_company.get(cik, ""),
+            sector="",
+            industry="",
+            market_cap=None,
+            price=None,
+            exchange="",
+            pe_ratio=None,  # Filled by enrichment (Price / EPS)
+            forward_pe=None,  # Requires analyst estimates (FMP, filled in Step 3)
+            peg_ratio=None,  # Filled by enrichment (P/E / growth)
+            price_to_fcf=None,  # Filled by enrichment (Price / FCF per share)
+            price_to_book=None,
+            price_to_sales=None,
+            ev_to_ebitda=None,
+            debt_to_equity=debt_to_equity,
+            quick_ratio=quick_ratio,
+            current_ratio=current_ratio,
+            interest_coverage_ratio=interest_coverage,
+            operating_margin=operating_margin,
+            net_profit_margin=net_margin,
+            gross_margin=None,
+            return_on_equity=roe,
+            eps_growth_yoy=eps_growth,
+            revenue_growth_yoy=revenue_growth,
+            operating_income_growth_yoy=operating_income_growth,
+            revenue_growth_qoq=None,
+            earnings_growth_qoq=None,
+            estimated_lt_growth=None,  # Requires analyst estimates (FMP, filled in Step 3)
+            analyst_recommendation=None,
+            analyst_target_price=None,
+            target_price_upside=None,  # Requires analyst target (FMP, filled in Step 3)
+            institutional_ownership=None,
+            institutional_transactions=None,
+            eps=eps,
+            revenue_per_share=revenue / shares if revenue and shares and shares > 0 else None,
+            fcf_per_share=fcf_per_share,
+            dividend_yield=None,
+            payout_ratio=None,
+        )
+        # The share count every per-share value of this record was divided by; the companyfacts
+        # backfill reuses it so one record never mixes share counts (not serialized: not a field).
+        stock._shares = shares if shares and shares > 0 else None
+        return stock
 
     def _apply_period_end(self, results: list) -> list:
         """
@@ -897,32 +1029,7 @@ class EdgarProvider(DataProvider):
             with stats_lock:
                 self.backfill_stats[field] += 1
 
-        # Rate limiter: max 10 requests per second
-        rate_lock = threading.Lock()
-        request_times: list[float] = []
-
-        def rate_limited_fetch(cik: int) -> dict:
-            """Fetch companyfacts with rate limiting."""
-            with rate_lock:
-                now = time.time()
-                # Remove timestamps older than 1 second
-                while request_times and now - request_times[0] > 1.0:
-                    request_times.pop(0)
-                # If at limit, wait
-                if len(request_times) >= 9:  # Leave 1 slot margin
-                    sleep_time = 1.0 - (now - request_times[0])
-                    if sleep_time > 0:
-                        time.sleep(sleep_time)
-                request_times.append(time.time())
-
-            url = COMPANYFACTS_URL.format(cik=cik)
-            try:
-                resp = http_requests.get(url, headers=self.HEADERS, timeout=15)
-                if resp.status_code == 200:
-                    return resp.json()
-            except Exception:
-                pass
-            return {}
+        rate_limited_fetch = self._fetch_companyfacts
 
         def backfill_stock(stock_cik_pair):
             """Fetch and compute missing metrics for one stock."""
@@ -944,40 +1051,17 @@ class EdgarProvider(DataProvider):
             latest_end = self._latest_ends.get(cik) or facts_end
             if getattr(stock, "period_end", None) is None:
                 stock.period_end = latest_end
-            def compute_ttm_from_facts(facts_: dict, tag: str, unit: str = "USD"):
-                return ttm_from_companyfacts(facts_, tag, unit, latest_end)
-            # Shares: latest instant value (not a TTM)
-            shares = None
-            us_gaap = facts.get("facts", {}).get("us-gaap", {})
-            shares_data = us_gaap.get("CommonStockSharesOutstanding", {}).get("units", {}).get("shares", [])
-            if shares_data:
-                latest_shares = sorted(
-                    [s for s in shares_data if s.get("end") and s.get("val")],
-                    key=lambda x: x["end"], reverse=True
-                )
-                if latest_shares:
-                    shares = latest_shares[0]["val"]
-            if not shares:
-                shares_data2 = us_gaap.get("WeightedAverageNumberOfDilutedSharesOutstanding", {}).get("units", {}).get("shares", [])
-                if shares_data2:
-                    latest = sorted(
-                        [s for s in shares_data2 if s.get("end") and s.get("val") and s.get("form") in ("10-Q", "10-K")],
-                        key=lambda x: x["end"], reverse=True
-                    )
-                    if latest:
-                        shares = latest[0]["val"]
-
+            # Shares: the count this record's other per-share values were divided by; else the count
+            # dated at the latest period. The old "newest CommonStockSharesOutstanding at any date" gave
+            # DUOL one share class (16.65M of 49.84M), so its FCF per share was 3x FMP's (2026-12-01).
+            shares = getattr(stock, "_shares", None) or shares_at(facts, latest_end)
             if not shares or shares <= 0:
                 return
 
             # Backfill operating cash flow → FCF
             if getattr(stock, 'fcf_per_share', None) is None:
-                ocf = compute_ttm_from_facts(facts, "NetCashProvidedByUsedInOperatingActivities")
-                if ocf is None:
-                    ocf = compute_ttm_from_facts(facts, "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations")
-                capex = compute_ttm_from_facts(facts, "PaymentsToAcquirePropertyPlantAndEquipment")
-                if capex is None:
-                    capex = compute_ttm_from_facts(facts, "PaymentsToAcquireProductiveAssets")
+                ocf = first_ttm(facts, OPERATING_CF_TAGS, latest_end)
+                capex = first_ttm(facts, CAPEX_TAGS, latest_end)
                 if ocf is not None and capex is not None:   # no capex tag: FCF stays None, never ocf - 0
                     fcf = ocf - capex
                     stock.fcf_per_share = round(fcf / shares, 4)
@@ -985,43 +1069,29 @@ class EdgarProvider(DataProvider):
 
             # Backfill operating income → operating margin
             if getattr(stock, 'operating_margin', None) is None:
-                op_income = compute_ttm_from_facts(facts, "OperatingIncomeLoss")
-                if op_income is None:
-                    op_income = compute_ttm_from_facts(facts, "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest")
-                revenue = compute_ttm_from_facts(facts, "RevenueFromContractWithCustomerExcludingAssessedTax")
-                if revenue is None:
-                    revenue = compute_ttm_from_facts(facts, "Revenues")
-                if revenue is None:
-                    revenue = compute_ttm_from_facts(facts, "RevenueFromContractWithCustomerIncludingAssessedTax")
+                op_income = first_ttm(facts, OPERATING_INCOME_TAGS, latest_end)
+                revenue = first_ttm(facts, REVENUE_TAGS, latest_end)
                 if op_income is not None and revenue and revenue > 0:
                     stock.operating_margin = round(op_income / revenue, 4)
                     recovered("operating_margin")
 
             # Backfill interest coverage (operating income / interest expense) for stocks whose D/E > 1.0
             if self._needs_icr(stock):
-                op_income = compute_ttm_from_facts(facts, "OperatingIncomeLoss")
-                if op_income is None:
-                    op_income = compute_ttm_from_facts(facts, "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest")
-                interest = None
-                for interest_tag in ("InterestExpense", "InterestAndDebtExpense", "InterestPaidNet"):
-                    interest = compute_ttm_from_facts(facts, interest_tag)
-                    if interest is not None:
-                        break
+                op_income = first_ttm(facts, OPERATING_INCOME_TAGS, latest_end)
+                interest = first_ttm(facts, INTEREST_EXPENSE_TAGS, latest_end)
                 if op_income and interest and interest > 0:
                     stock.interest_coverage_ratio = op_income / interest
                     recovered("interest_coverage_ratio")
             # Backfill net income → EPS
             if getattr(stock, 'eps', None) is None:
-                net_income = compute_ttm_from_facts(facts, "NetIncomeLoss")
+                net_income = first_ttm(facts, NET_INCOME_TAGS, latest_end)
                 if net_income is not None:
                     stock.eps = round(net_income / shares, 4)
                     recovered("eps")
 
             # Backfill revenue → revenue_per_share
             if getattr(stock, 'revenue_per_share', None) is None:
-                revenue = compute_ttm_from_facts(facts, "RevenueFromContractWithCustomerExcludingAssessedTax")
-                if revenue is None:
-                    revenue = compute_ttm_from_facts(facts, "Revenues")
+                revenue = first_ttm(facts, REVENUE_TAGS, latest_end)
                 if revenue is not None and shares > 0:
                     stock.revenue_per_share = round(revenue / shares, 4)
                     recovered("revenue_per_share")

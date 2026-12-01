@@ -5,7 +5,7 @@ Elements, as-of fields and maximum ages (numbers and reasons: r3-findings.md "C-
 architecture.md "Data Freshness: Market and Fundamental Data"):
   price 4 d | EDGAR period end 180 d | FMP ratios/profile fetch 4 d | estimates fetch 4 d |
   grades fetch 4 d | targets fetch 4 d | guidance 30 d | industry P/E 4 d | HHI 7 d |
-  industry averages 7 d | foreign-filer file 35 d.
+  industry averages 7 d.
 """
 import importlib.util
 import os
@@ -47,7 +47,6 @@ def d(n):
 def test_max_ages_are_the_documented_numbers():
     assert fr.PRICE_MAX_AGE_DAYS == 4
     assert fr.EDGAR_MAX_AGE_DAYS == 180
-    assert fr.FOREIGN_FILE_MAX_AGE_DAYS == 35
     assert fr.FMP_MAX_AGE_DAYS == 4
     assert fr.GROWTH_PERIOD_MAX_AGE_DAYS == 400
     assert fr.GUIDANCE_MAX_AGE_DAYS == 30
@@ -211,7 +210,7 @@ def test_step1_companyfacts_recovered_stock_is_dated_by_its_latest_filing(frozen
     assert stock.period_end == "2026-09-30"
 
 
-# ---------- Step 3: prices, FMP as-of stamps, foreign filers, industry P/E ----------
+# ---------- Step 3: prices, FMP as-of stamps, industry P/E ----------
 @pytest.mark.regression
 def test_polygon_prices_older_than_4_days_are_not_used(monkeypatch):
     # Base logic: get_last_trading_day walked back up to 10 days and the date was used as "current".
@@ -280,33 +279,6 @@ def test_enriched_latest_fields_carry_every_as_of_date():
               "screen_price_as_of", "pe_industry_as_of", "period_end"):
         assert f in enrichment.ENRICHED_LATEST_FIELDS, f
         assert f in sc.CARRIED_LATEST_FIELDS, f
-
-
-def _ref(generated_days_ago, filings):
-    return {"generated_at": f"{d(generated_days_ago)}T06:00:00+00:00",
-            "stocks": [{"symbol": s, "last_filing_date": d(age), "eps": 1.0} for s, age in filings]}
-
-
-@pytest.mark.regression
-def test_foreign_filer_file_older_than_35_days_is_ignored():
-    prices = {"ATAT": 20.0}
-    assert enrichment.load_foreign_filers(_ref(36, [("ATAT", 60)]), prices, set(), TODAY) == []
-    assert [s["symbol"] for s in enrichment.load_foreign_filers(_ref(35, [("ATAT", 60)]), prices, set(), TODAY)] == ["ATAT"]
-
-
-@pytest.mark.regression
-def test_foreign_filer_with_old_filing_is_dropped_and_the_rest_are_dated():
-    prices = {"A": 1.0, "B": 2.0, "C": 3.0}
-    out = enrichment.load_foreign_filers(_ref(5, [("A", 100), ("B", 181), ("C", 60)]), prices, {"C"}, TODAY)
-    assert [s["symbol"] for s in out] == ["A"]          # B too old, C already covered by Step 1
-    assert out[0]["period_end"] == d(100) and out[0]["price"] == 1.0
-    assert enrichment.load_foreign_filers({"stocks": [{"symbol": "A"}]}, prices, set(), TODAY) == []   # no generated_at
-
-
-@pytest.mark.regression
-def test_foreign_filer_without_a_filing_date_is_dropped():
-    ref = {"generated_at": f"{d(1)}T06:00:00+00:00", "stocks": [{"symbol": "A", "eps": 1.0}]}
-    assert enrichment.load_foreign_filers(ref, {"A": 1.0}, set(), TODAY) == []
 
 
 @pytest.mark.regression

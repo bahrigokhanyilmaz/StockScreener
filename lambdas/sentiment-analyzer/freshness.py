@@ -20,8 +20,6 @@ INDUSTRY_PE_MAX_AGE_DAYS = 4
 # EDGAR period end: 90 days of quarter + 90 days of the latest 10-K deadline (non-accelerated
 # filers, 90 days after fiscal year end) = 180. A 10-Q is due 40-45 days after the quarter.
 EDGAR_MAX_AGE_DAYS = 180
-# Monthly foreign-filer reference file (generated on the 1st): 31 days + 4 days of slack.
-FOREIGN_FILE_MAX_AGE_DAYS = 35
 # FMP annual-growth fallback row: one fiscal year + 35 days to file.
 GROWTH_PERIOD_MAX_AGE_DAYS = 400
 GUIDANCE_MAX_AGE_DAYS = 30        # same as the guidance penalty decay
