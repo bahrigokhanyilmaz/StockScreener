@@ -10,6 +10,7 @@ returns a strict, evidence-gated signal. Step 7 turns it into a penalty.
 Pure helpers except extract_guidance, which takes the Bedrock client as an argument.
 """
 
+import hashlib
 import json
 import math
 import re
@@ -43,6 +44,29 @@ PENALTY_COMPONENTS = (
     ("demand_outlook", "down"),
     (BOOL_FIELD, True),
 )
+# Ranked verdict rule (user-approved 2026-12-01). The market judges an outlook against expectations,
+# so the deciding items are, in order: (1) forward guidance below analyst consensus; (2) guidance
+# lowered against the company's own prior range when the text states no consensus. Either makes the
+# verdict negative. Margin down, demand down and pull-forward/one-time are secondary: alone they are
+# cautions (listed, no penalty, verdict not negative); with (1) or (2) they add penalty points.
+# Evidence (2026-12-01): on identical text the model returned the same components 28/28 times; the
+# earlier flips came from different input text, not from the model.
+SECONDARY_COMPONENTS = (("margin_outlook", "down"), ("demand_outlook", "down"), (BOOL_FIELD, True))
+
+
+def outlook_is_negative(parsed: dict) -> bool:
+    """Rule (1) or (2) above, from the evidence-gated components."""
+    consensus = parsed.get("guidance_vs_consensus")
+    if consensus == "below":
+        return True
+    return parsed.get("guidance_vs_prior") == "lowered" and consensus == "not_stated"
+
+
+def cautions(parsed: dict) -> list:
+    """The secondary components present (shown in the Guidance block; no penalty on their own)."""
+    return [name for name, value in SECONDARY_COMPONENTS if parsed.get(name) == value]
+
+
 MAX_ANALYST_ACTIONS = 8
 MAX_QUOTES = 3
 QUOTE_CHARS = 160
@@ -141,15 +165,18 @@ def parse_guidance_response(text: str):
                                                    for x in (quotes if isinstance(quotes, list) else []))
                                        if q][:MAX_QUOTES]
     parsed["evidence_fields_present"] = present
-    # The verdict follows the evidence-gated components, not the model's free-text verdict (HLIO:
-    # consensus "below" + margin "down" came back with verdict "neutral" on two runs). Any penalty
-    # component -> negative; none -> never negative. The model's own verdict is kept as model_verdict.
+    # The verdict follows the ranked rule on the evidence-gated components (outlook_is_negative), not
+    # the model's free-text verdict, which is kept as model_verdict. Without rule (1) or (2) the verdict
+    # is never negative (a model "negative" becomes "neutral"); cautions are listed, they do not change it.
     model_verdict = raw.get("verdict") if raw.get("verdict") in VERDICTS else "neutral"
     parsed["model_verdict"] = model_verdict
-    if any(parsed.get(name) == value for name, value in PENALTY_COMPONENTS):
+    parsed["cautions"] = cautions(parsed)
+    if outlook_is_negative(parsed):
         parsed["verdict"] = "negative"
+    elif model_verdict == "negative":
+        parsed["verdict"] = "neutral"
     else:
-        parsed["verdict"] = "neutral" if model_verdict == "negative" else model_verdict
+        parsed["verdict"] = model_verdict
 
     confidence = raw.get("confidence")
     ok = isinstance(confidence, (int, float)) and not isinstance(confidence, bool) and math.isfinite(confidence)
@@ -191,7 +218,10 @@ def build_guidance_input(articles: list, max_chars: int = MAX_INPUT_CHARS) -> tu
         titles.append(a.get("title", ""))
 
     text = "\n\n".join(parts)[:max_chars]
-    return text, {"input_chars": len(text), "input_titles": titles[:5]}
+    # input_sha: fingerprint of the exact text the verdict came from, so any stored signal can be
+    # traced (two runs that disagree on a stock can be checked for different input).
+    return text, {"input_chars": len(text), "input_titles": titles[:5],
+                  "input_sha": hashlib.sha256(text.encode("utf-8")).hexdigest()[:16] if text else None}
 
 
 def select_guidance_targets(stocks: list, max_calls: int = GUIDANCE_MAX_CALLS) -> tuple:
@@ -237,6 +267,7 @@ def build_guidance_signal(parsed: dict, event: dict, meta: dict, model_id: str,
         "extraction_count": ((prior.get("extraction_count") or 1) + 1) if same_event else 1,
         "input_chars": meta["input_chars"],
         "input_titles": meta["input_titles"],
+        "input_sha": meta.get("input_sha"),
         "model": model_id,
     }
 

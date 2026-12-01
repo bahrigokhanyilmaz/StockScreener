@@ -1,0 +1,38 @@
+{
+ "HLIO": {
+  "input_sha_experiment": "47998a322f",
+  "input_chars": 13311,
+  "reply": "```json\n{\n  \"guidance_vs_prior\": \"raised\",\n  \"guidance_vs_consensus\": \"below\",\n  \"margin_outlook\": \"down\",\n  \"demand_outlook\": \"up\",\n  \"one_time_or_pull_forward_flag\": true,\n  \"analyst_actions\": [\n    {\n      \"firm\": \"JPMorgan Chase & Co.\",\n      \"action\": \"target cut\",\n      \"target\": \"$90.00\"\n    },\n    {\n      \"firm\": \"Stifel Nicolaus\",\n      \"action\": \"target cut\",\n      \"target\": \"$65.00\"\n    }\n  ],\n  \"key_quotes_or_numbers\": [\n    \"Full year 2026 sales guidance raised to $895M-$902M from $880M-$900M; adjusted EPS tightened to $3.08-$3.15\",\n    \"Q4 2026 EPS guidance $0.60-$0.67 below consensus $0.74; Q4 EBITDA margin outlook 18.5%-19.5% pressured by seasonal volume\",\n    \"$4M-$5M pull-forward sales from customers ordering ahead of announced price increases; pricing benefits expected more in 2027\"\n  ],\n  \"evidence_fields_present\": [\n    \"guidance_vs_prior\",\n    \"guidance_vs_consensus\",\n    \"margin_outlook\",\n    \"demand_outlook\",\n    \"one_time_or_pull_forward_flag\"\n  ],\n  \"verdict\": \"neutral\",\n  \"confidence\": 0.72\n}\n```"
+ },
+ "VVX": {
+  "input_sha_experiment": "72377e66e1",
+  "input_chars": 2748,
+  "reply": "```json\n{\n  \"guidance_vs_prior\": \"raised\",\n  \"guidance_vs_consensus\": \"below\",\n  \"margin_outlook\": \"down\",\n  \"demand_outlook\": \"down\",\n  \"one_time_or_pull_forward_flag\": false,\n  \"analyst_actions\": [\n    {\n      \"firm\": \"Bank of America\",\n      \"action\": \"downgrade\",\n      \"target\": \"$73.00\"\n    },\n    {\n      \"firm\": \"Seeking Alpha\",\n      \"action\": \"upgrade\",\n      \"target\": \"$87.75\"\n    },\n    {\n      \"firm\": \"Citigroup\",\n      \"action\": \"target raise\",\n      \"target\": \"$83.00\"\n    }\n  ],\n  \"key_quotes_or_numbers\": [\n    \"FY 2026 EPS guidance 6.150-6.550 vs consensus 6.240; revenue guidance $5.0-5.1B vs consensus $5.0B\",\n    \"Q3 adjusted EBITDA margin slipped to 7.0%; Middle East work reduced and national security uncertainty clouds 2027\",\n    \"Strong bookings and $12.8B backlog support FY 2026 guidance raise, but margin pressure and demand headwinds noted\"\n  ],\n  \"evidence_fields_present\": [\n    \"guidance_vs_prior\",\n    \"guidance_vs_consensus\",\n    \"margin_outlook\",\n    \"demand_outlook\"\n  ],\n  \"verdict\": \"negative\",\n  \"confidence\": 0.72\n}\n```"
+ },
+ "ENS": {
+  "input_sha_experiment": "6aff83e5b1",
+  "input_chars": 12676,
+  "reply": "```json\n{\n  \"guidance_vs_prior\": \"maintained\",\n  \"guidance_vs_consensus\": \"not_stated\",\n  \"margin_outlook\": \"down\",\n  \"demand_outlook\": \"up\",\n  \"one_time_or_pull_forward_flag\": false,\n  \"analyst_actions\": [\n    {\n      \"firm\": \"Wall Street Zen\",\n      \"action\": \"downgrade\",\n      \"target\": \"\"\n    },\n    {\n      \"firm\": \"Oppenheimer\",\n      \"action\": \"target cut\",\n      \"target\": \"$210.00\"\n    }\n  ],\n  \"key_quotes_or_numbers\": [\n    \"Q3 revenue guidance $935M-$975M reflects continued strength in defense and data centers\",\n    \"CFO warns freight and commodity inflation may pressure margins; IMS segment margins face Q3 headwinds\",\n    \"Material handling showing early recovery signs expected in Q4 and fiscal 2028\"\n  ],\n  \"evidence_fields_present\": [\n    \"guidance_vs_prior\",\n    \"margin_outlook\",\n    \"demand_outlook\"\n  ],\n  \"verdict\": \"neutral\",\n  \"confidence\": 0.72\n}\n```"
+ },
+ "PSIX": {
+  "input_sha_experiment": "708e7b1268",
+  "input_chars": 13048,
+  "reply": "```json\n{\n  \"guidance_vs_prior\": \"raised\",\n  \"guidance_vs_consensus\": \"not_stated\",\n  \"margin_outlook\": \"down\",\n  \"demand_outlook\": \"down\",\n  \"one_time_or_pull_forward_flag\": true,\n  \"analyst_actions\": [\n    {\n      \"firm\": \"Wall Street Zen\",\n      \"action\": \"upgrade\",\n      \"target\": \"\"\n    }\n  ],\n  \"key_quotes_or_numbers\": [\n    \"Management raised second half 2026 sales outlook, projecting revenue will exceed prior year period levels\",\n    \"Gross margin expected to decline in Q4 as $3.8M tariff refund is non-recurring; softness in oil and gas demand expected to continue\",\n    \"Sequential sales growth of 32.5% driven by data center products; tariff refund contributed 188 basis points to Q3 gross margin\"\n  ],\n  \"evidence_fields_present\": [\n    \"guidance_vs_prior\",\n    \"margin_outlook\",\n    \"demand_outlook\",\n    \"one_time_or_pull_forward_flag\"\n  ],\n  \"verdict\": \"neutral\",\n  \"confidence\": 0.72\n}\n```"
+ },
+ "HRMY": {
+  "input_sha_experiment": "1ab983a556",
+  "input_chars": 13060,
+  "reply": "```json\n{\n  \"guidance_vs_prior\": \"maintained\",\n  \"guidance_vs_consensus\": \"not_stated\",\n  \"margin_outlook\": \"down\",\n  \"demand_outlook\": \"up\",\n  \"one_time_or_pull_forward_flag\": true,\n  \"analyst_actions\": [\n    {\n      \"firm\": \"HC Wainwright\",\n      \"action\": \"downgrade\",\n      \"target\": \"\"\n    }\n  ],\n  \"key_quotes_or_numbers\": [\n    \"WAKIX FY2026 guidance reiterated at $1.0B-$1.04B; company on track to hit milestone for first time\",\n    \"Q3 net revenue $268.9M, +12% YoY; COGS increased to 30% of revenue from 25% due to Novitium royalty\",\n    \"Q3 EPS $0.81 vs $0.87 prior year, impacted by $25M MSN Labs milestone charge and higher royalty expenses\"\n  ],\n  \"evidence_fields_present\": [\n    \"guidance_vs_prior\",\n    \"margin_outlook\",\n    \"demand_outlook\",\n    \"one_time_or_pull_forward_flag\"\n  ],\n  \"verdict\": \"negative\",\n  \"confidence\": 0.72\n}\n```"
+ },
+ "HL": {
+  "input_sha_experiment": "b4b1c35606",
+  "input_chars": 2979,
+  "reply": "```json\n{\n  \"guidance_vs_prior\": \"raised\",\n  \"guidance_vs_consensus\": \"not_stated\",\n  \"margin_outlook\": \"not_stated\",\n  \"demand_outlook\": \"not_stated\",\n  \"one_time_or_pull_forward_flag\": false,\n  \"analyst_actions\": [],\n  \"key_quotes_or_numbers\": [\n    \"Record operating and free cash flow in Q3 2026; cash balance built to nearly $700 million\",\n    \"Company raised 2026 guidance following strong Q3 results\",\n    \"Keno Hill permitting delays temper the outlook despite record cash flow performance\"\n  ],\n  \"evidence_fields_present\": [\n    \"guidance_vs_prior\"\n  ],\n  \"verdict\": \"positive\",\n  \"confidence\": 0.72\n}\n```"
+ },
+ "III": {
+  "input_sha_experiment": "1a4bed95d7",
+  "input_chars": 2482,
+  "reply": "```json\n{\n  \"guidance_vs_prior\": \"not_stated\",\n  \"guidance_vs_consensus\": \"not_stated\",\n  \"margin_outlook\": \"up\",\n  \"demand_outlook\": \"up\",\n  \"one_time_or_pull_forward_flag\": false,\n  \"analyst_actions\": [\n    {\n      \"firm\": \"Sidoti\",\n      \"action\": \"downgrade\",\n      \"target\": \"\"\n    },\n    {\n      \"firm\": \"Noble Financial\",\n      \"action\": \"downgrade\",\n      \"target\": \"\"\n    }\n  ],\n  \"key_quotes_or_numbers\": [\n    \"AI revenue hit 50% of total sales, up 56% year over year\",\n    \"Revenue $65.1M, up 4.4% YoY; adjusted EBITDA margin climbed to 15.4%\",\n    \"Record recurring revenue reported in Q3 2026\"\n  ],\n  \"evidence_fields_present\": [\n    \"margin_outlook\",\n    \"demand_outlook\"\n  ],\n  \"verdict\": \"negative\",\n  \"confidence\": 0.55\n}\n```"
+ },
+ "_note": "Real Bedrock replies recorded 2026-12-01 (temperature 0). Each stock: 4 runs on the same text gave identical components."
+}

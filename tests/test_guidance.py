@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from conftest import LAMBDAS_DIR, load_handler
+from conftest import LAMBDAS_DIR, REPO_ROOT, load_handler
 
 sa = load_handler("sentiment-analyzer")
 sys.path.insert(0, os.path.join(LAMBDAS_DIR, "news-fetcher"))
@@ -151,7 +151,7 @@ def test_input_trims_snippets_and_skips_articles_without_text():
     text, meta = g.build_guidance_input(arts)
     assert "s" * g.SNIPPET_CHARS in text and "s" * (g.SNIPPET_CHARS + 1) not in text
     assert "z" * 50 not in text
-    assert g.build_guidance_input([]) == ("", {"input_chars": 0, "input_titles": []})
+    assert g.build_guidance_input([]) == ("", {"input_chars": 0, "input_titles": [], "input_sha": None})
 
 
 # ---------- selection: idempotency, cap, priority ----------
@@ -283,16 +283,51 @@ def test_hlio_neutral_verdict_penalty_from_dry_run_decays_to_zero():
     sig = {**g.parse_guidance_response(_reply()), "event_date": "2026-11-05"}
     assert gp.guidance_penalty(sig, "2026-11-22")[0] == pytest.approx(-2.925, abs=0.006)   # 9 x 0.75 x (1 - 17/30)
     assert gp.guidance_penalty(sig, "2026-12-05")[0] == 0
+# --- Ranked rule (2026-12-01): below consensus, or lowered vs prior with no consensus, decides ---
 @pytest.mark.unit
-@pytest.mark.parametrize("fields,present", [
-    ({"guidance_vs_prior": "lowered"}, "guidance_vs_prior"),
-    ({"demand_outlook": "down"}, "demand_outlook"),
-    ({"one_time_or_pull_forward_flag": True}, "one_time_or_pull_forward_flag"),
+@pytest.mark.parametrize("fields,present,expected", [
+    ({"guidance_vs_prior": "lowered"}, ["guidance_vs_prior"], "negative"),          # (2): no consensus stated
+    ({"guidance_vs_consensus": "below", "guidance_vs_prior": "raised"},
+     ["guidance_vs_consensus", "guidance_vs_prior"], "negative"),                    # (1) outranks a raise
+    ({"guidance_vs_prior": "lowered", "guidance_vs_consensus": "above"},
+     ["guidance_vs_prior", "guidance_vs_consensus"], "positive"),                    # lowered but above consensus
+    ({"margin_outlook": "down"}, ["margin_outlook"], "positive"),                     # caution alone
+    ({"demand_outlook": "down"}, ["demand_outlook"], "positive"),
+    ({"one_time_or_pull_forward_flag": True}, ["one_time_or_pull_forward_flag"], "positive"),
 ])
-def test_each_penalty_component_makes_verdict_negative(fields, present):
-    reply = json.dumps({"evidence_fields_present": [present], "verdict": "positive", "confidence": 0.5, **fields})
+def test_only_the_ranked_rule_makes_the_verdict_negative(fields, present, expected):
+    reply = json.dumps({"evidence_fields_present": present, "verdict": "positive", "confidence": 0.5, **fields})
     parsed = g.parse_guidance_response(reply)
-    assert parsed["verdict"] == "negative" and parsed["model_verdict"] == "positive"
+    assert parsed["verdict"] == expected and parsed["model_verdict"] == "positive"
+
+
+RECORDED = json.load(open(os.path.join(REPO_ROOT, "tests", "fixtures", "contracts",
+                                       "bedrock_guidance_replies_2026-12-01.json")))
+
+
+@pytest.mark.regression
+@pytest.mark.parametrize("symbol,verdict,cautions", [
+    ("HLIO", "negative", ["margin_outlook", "one_time_or_pull_forward_flag"]),   # below consensus
+    ("VVX", "negative", ["margin_outlook", "demand_outlook"]),                    # below consensus
+    ("ENS", "neutral", ["margin_outlook"]),             # base rule: negative on margin down alone
+    ("PSIX", "neutral", ["margin_outlook", "demand_outlook", "one_time_or_pull_forward_flag"]),
+    ("HRMY", "neutral", ["margin_outlook", "one_time_or_pull_forward_flag"]),
+    ("HL", "positive", []),
+    ("III", "neutral", []),
+])
+def test_recorded_replies_follow_the_ranked_rule(symbol, verdict, cautions):
+    parsed = g.parse_guidance_response(RECORDED[symbol]["reply"])
+    assert parsed["verdict"] == verdict and parsed["cautions"] == cautions
+
+
+@pytest.mark.unit
+def test_the_signal_records_a_fingerprint_of_its_input():
+    text, meta = g.build_guidance_input([{"title": "Q3 results", "description": "Q4 guide below consensus"}])
+    again, meta2 = g.build_guidance_input([{"title": "Q3 results", "description": "Q4 guide below consensus"}])
+    other, meta3 = g.build_guidance_input([{"title": "Q3 results", "description": "record sales"}])
+    assert meta["input_sha"] == meta2["input_sha"] != meta3["input_sha"] and len(meta["input_sha"]) == 16
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize("model_verdict,expected", [("positive", "positive"), ("neutral", "neutral"),
                                                     ("negative", "neutral")])
