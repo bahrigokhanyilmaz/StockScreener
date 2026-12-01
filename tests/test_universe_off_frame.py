@@ -382,9 +382,23 @@ def test_an_sec_outage_stops_the_run_early(monkeypatch, requests_mock):
     requests_mock.get(re.compile(r"https://data.sec.gov/api/xbrl/companyfacts/.*"), status_code=503)
     prov = ep.EdgarProvider()
     with pytest.raises(ProviderError):
-        for cik in range(ep.EdgarProvider.MAX_COMPANYFACTS_FAILURES + 1):
+        for cik in range(ep.EdgarProvider.BREAKER_MIN_ATTEMPTS):
             prov._fetch_companyfacts(cik)
-    assert prov.companyfacts_failures == ep.EdgarProvider.MAX_COMPANYFACTS_FAILURES + 1
+    assert prov.companyfacts_attempts == ep.EdgarProvider.BREAKER_MIN_ATTEMPTS
+    assert prov.companyfacts_failure_reasons == {"HTTP 503": ep.EdgarProvider.BREAKER_MIN_ATTEMPTS}
+
+
+@pytest.mark.regression
+def test_a_one_percent_failure_rate_does_not_stop_the_run(monkeypatch, requests_mock):
+    """2026-12-01: 51 of ~5,100 requests (1%) failed after retries; the old fixed limit of 50 stopped the run."""
+    monkeypatch.setattr(ep.time, "sleep", lambda s: None)
+    # requests_mock tries the most recently registered matcher first
+    requests_mock.get(re.compile(r"https://data.sec.gov/api/xbrl/companyfacts/.*"), json={"facts": {}})
+    requests_mock.get(re.compile(r"https://data.sec.gov/api/xbrl/companyfacts/CIK0*\d*[1-9]00\.json"), status_code=503)
+    prov = ep.EdgarProvider()
+    for cik in range(1, 6001):
+        prov._fetch_companyfacts(cik)
+    assert prov.companyfacts_failures == 54 and prov.companyfacts_attempts == 6000
 
 
 # ---------- frames path: prior-year TTM uses the same tag ----------
@@ -521,3 +535,58 @@ def test_bank_revenue_is_net_interest_income_plus_noninterest_income():
 ])
 def test_reported_eps_is_used_when_plausible(reported, computed, ni, rps, expected):
     assert ep.pick_eps(reported, computed, ni, rps) == expected
+
+
+# ---------- restatements (APTV 2026 spin-off, real values recorded 2026-12-01) ----------
+
+def _aptv_revenue():
+    """APTV Revenues entries as SEC returns them: 2025 quarters restated in 2026 10-Qs after a spin-off;
+    the FY2025 10-K (filed 2026-02-06) is on the old basis."""
+    rows = [("2025-01-01", "2025-09-30", "2025-10-30", "10-Q", 15245), ("2025-01-01", "2025-09-30", "2026-11-03", "10-Q", 9313),
+            ("2025-01-01", "2025-12-31", "2026-02-06", "10-K", 20398),
+            ("2026-01-01", "2026-09-30", "2026-11-03", "10-Q", 9505)]
+    return {"facts": {"us-gaap": {"Revenues": {"units": {"USD": [
+        {"start": a, "end": b, "filed": c, "form": d, "val": v * 1_000_000} for a, b, c, d, v in rows]}}}}}
+
+
+@pytest.mark.regression
+def test_a_ttm_that_mixes_a_restated_year_with_an_older_annual_is_none():
+    # base code: 20,398 + 9,505 - 9,313 = 20,590M (the old annual added to restated quarters)
+    assert ep.ttm_from_companyfacts(_aptv_revenue(), "Revenues", "USD", "2026-09-30") is None
+    assert ep.restated_since_annual(_aptv_revenue(), "2026-09-30") is True
+
+
+@pytest.mark.unit
+def test_an_unrestated_history_is_unaffected():
+    f = _aptv_revenue()
+    f["facts"]["us-gaap"]["Revenues"]["units"]["USD"] = [u for u in f["facts"]["us-gaap"]["Revenues"]["units"]["USD"]
+                                                          if u["filed"] != "2026-11-03" or u["start"] == "2026-01-01"]
+    assert ep.ttm_from_companyfacts(f, "Revenues", "USD", "2026-09-30") == (20398 + 9505 - 15245) * 1_000_000
+    assert ep.restated_since_annual(f, "2026-09-30") is False
+
+
+@pytest.mark.regression
+def test_a_frames_built_company_with_a_restatement_is_rebuilt_from_its_filings(monkeypatch, requests_mock):
+    monkeypatch.setattr(ep.time, "sleep", lambda s: None)
+    f = _aptv_revenue()
+    f["facts"]["us-gaap"]["CommonStockSharesOutstanding"] = {"units": {"shares": [
+        {"end": "2026-09-30", "val": 203_657_038, "form": "10-Q", "filed": "2026-11-03"}]}}
+    requests_mock.get(re.compile(r"https://data.sec.gov/api/xbrl/companyfacts/.*"), json=f)
+    prov = ep.EdgarProvider()
+    prov._ticker_to_cik = {"APTV": 1521332}
+    prov._latest_ends = {1521332: "2026-09-30"}
+    from providers.base import StockFundamentals
+    stock = StockFundamentals(symbol="APTV", revenue_per_share=101.1, eps=5.0, period_end="2026-09-30")
+    prov._backfill_missing_from_companyfacts([stock])
+    assert stock.revenue_per_share is None                 # base code: kept the mixed frame value
+    assert prov.backfill_stats["restated_rebuilt"] == 1 and stock.period_end == "2026-09-30"
+
+
+@pytest.mark.unit
+def test_a_small_reclassification_keeps_the_ttm():
+    """BMRC-like: prior-year nine months restated by $1M on a $110M year: under 2% of the annual."""
+    rows = [("2025-01-01", "2025-09-30", "2025-10-30", "10-Q", 82), ("2025-01-01", "2025-09-30", "2026-11-05", "10-Q", 81),
+            ("2025-01-01", "2025-12-31", "2026-02-20", "10-K", 110), ("2026-01-01", "2026-09-30", "2026-11-05", "10-Q", 85)]
+    f = {"facts": {"us-gaap": {"Revenues": {"units": {"USD": [
+        {"start": a, "end": b, "filed": c, "form": d, "val": v * 1_000_000} for a, b, c, d, v in rows]}}}}}
+    assert ep.ttm_from_companyfacts(f, "Revenues", "USD", "2026-09-30") == (110 + 85 - 81) * 1_000_000

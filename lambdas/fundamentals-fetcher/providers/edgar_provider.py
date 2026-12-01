@@ -128,16 +128,40 @@ MIN_SHARES = 1_000_000
 
 
 def _facts_entries(facts: dict, tag: str, unit: str = "USD") -> list:
-    """Periodic-report duration entries of one tag since 2023, one per (start, end): the latest filing wins."""
+    """
+    Periodic-report duration entries of one tag since 2023, one per (start, end): the latest filing
+    wins. Each entry also carries `first_val`, the value as first filed, so a later restatement
+    (a spin-off or discontinued operation restating prior periods) can be detected.
+    """
     units = facts.get("facts", {}).get("us-gaap", {}).get(tag, {}).get("units", {}).get(unit, [])
-    latest = {}
+    latest, first = {}, {}
     for u in units:
         if (u.get("form") in PERIODIC_FORMS and u.get("start") and u.get("end", "") >= "2023-01-01"
                 and u.get("val") is not None):
             key = (u["start"], u["end"])
             if key not in latest or u.get("filed", "") >= latest[key].get("filed", ""):
                 latest[key] = u
-    return list(latest.values())
+            if key not in first or u.get("filed", "") < first[key].get("filed", ""):
+                first[key] = u
+    return [{**u, "first_val": first[key]["val"]} for key, u in latest.items()]
+
+
+# A prior-year figure restated after the annual report was filed means the annual and the
+# year-to-date figures describe different businesses (APTV 2026: Q2 2025 revenue $5,208M as filed,
+# $3,199M restated after a spin-off). The TTM is rejected when the restatement would move it by more
+# than this share of the annual figure; smaller reclassifications are kept (BMRC 2026: one quarter's
+# net interest income restated by $1.0M, under 1% of the year).
+RESTATEMENT_TOLERANCE = 0.02
+
+
+def restated_after(entry: dict, annual: dict) -> bool:
+    """True when `entry` was restated in a filing made after `annual` was filed, by more than
+    RESTATEMENT_TOLERANCE of the annual value."""
+    first, now, year = entry.get("first_val"), entry.get("val"), annual.get("val")
+    if first is None or now is None or not year:
+        return False
+    material = abs(now - first) / abs(year) > RESTATEMENT_TOLERANCE
+    return material and entry.get("filed", "") > annual.get("filed", "")
 
 
 def facts_latest_end(facts: dict):
@@ -163,6 +187,12 @@ def ttm_from_companyfacts(facts: dict, tag: str, unit: str, latest_end: str):
 
 def ttm_from_entries(entries: list, latest_end: str):
     """The TTM rule of ttm_from_companyfacts applied to a list of duration entries."""
+    return ttm_detail(entries, latest_end)[0]
+
+
+def ttm_detail(entries: list, latest_end: str) -> tuple:
+    """(TTM or None, reason). reason is "restated" when the annual predates a restatement of the
+    prior-year period (see restated_after), else None."""
     def days(u):
         return _days_between(u["start"], u["end"])
     def near(end, target, tolerance):
@@ -170,13 +200,13 @@ def ttm_from_entries(entries: list, latest_end: str):
         return gap is not None and abs(gap) <= tolerance
     current = [u for u in entries if near(u["end"], latest_end, 7) and days(u)]
     if not current:
-        return None
+        return None, None
     annual_now = [u for u in current if 350 <= days(u) <= 380 and u["form"] in ANNUAL_FORMS]
     if annual_now:
-        return annual_now[0]["val"]
+        return annual_now[0]["val"], None
     ytd = max(current, key=days)
     if days(ytd) < 60 or days(ytd) > 300:
-        return None
+        return None, None
     def gap_is(first, second, expected, tolerance):
         gap = _days_between(first, second)
         return gap is not None and abs(gap - expected) <= tolerance
@@ -184,8 +214,12 @@ def ttm_from_entries(entries: list, latest_end: str):
                and gap_is(u["end"], ytd["start"], 1, 7)]
     prior = [u for u in entries if abs(days(u) - days(ytd)) <= 7 and gap_is(u["end"], ytd["end"], 365, 10)]
     if not annuals or not prior:
-        return None
-    return annuals[0]["val"] + ytd["val"] - prior[0]["val"]
+        return None, None
+    if restated_after(prior[0], annuals[0]):
+        # The annual is on the old basis, the year-to-date and prior year-to-date on the new one:
+        # adding them mixes two businesses. No TTM until a 10-K on the new basis (Missing Data = FAIL).
+        return None, "restated"
+    return annuals[0]["val"] + ytd["val"] - prior[0]["val"], None
 
 
 
@@ -253,6 +287,17 @@ def source_ttm(facts: dict, sources, latest_end: str, unit: str = "USD", only=No
             if not largest:
                 break
     return choose_source(values, largest, last_resort)
+
+
+RESTATEMENT_CHECK_TAGS = tuple(dict.fromkeys(
+    [tag for src in REVENUE_SOURCES for tag in src] + list(NET_INCOME_TAGS) + list(OPERATING_CF_TAGS)))
+
+
+def restated_since_annual(facts: dict, latest_end: str) -> bool:
+    """True when any revenue, net income or operating cash flow TTM would mix an annual report with
+    year-to-date figures restated after it (spin-off, discontinued operation)."""
+    return any(ttm_detail(_facts_entries(facts, tag), latest_end)[1] == "restated"
+               for tag in RESTATEMENT_CHECK_TAGS)
 
 
 def revenue_ttm(facts: dict, latest_end: str, only=None):
@@ -467,6 +512,8 @@ class EdgarProvider(DataProvider):
         self._rate_lock = threading.Lock()
         self._request_times: list = []
         self.companyfacts_failures = 0             # companyfacts requests that failed after all retries
+        self.companyfacts_attempts = 0
+        self.companyfacts_failure_reasons: dict = {}   # HTTP status or exception name -> count
 
     @property
     def name(self) -> str:
@@ -972,7 +1019,10 @@ class EdgarProvider(DataProvider):
     COMPANYFACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json"
 
     COMPANYFACTS_ATTEMPTS = 3        # a 429, 5xx or network error is retried (1 s, then 2 s back-off)
-    MAX_COMPANYFACTS_FAILURES = 50   # 0 on 2026-12-01 over ~4,500 requests
+    # Circuit breaker: an SEC outage is a failure RATE, not a count. A full run makes ~5,100 requests;
+    # 51 (1%) failed after retries on 2026-12-01 while a 400-request probe had none.
+    BREAKER_MIN_ATTEMPTS = 200
+    BREAKER_MAX_FAILURE_RATE = 0.05
 
     def _fetch_companyfacts(self, cik: int) -> dict:
         """
@@ -980,6 +1030,9 @@ class EdgarProvider(DataProvider):
         {} when the company has none (404) or every attempt failed; failures are counted in
         `self.companyfacts_failures` so a burst of errors is visible in the Step 1 metadata.
         """
+        with self._rate_lock:
+            self.companyfacts_attempts += 1
+        reason = None
         for attempt in range(self.COMPANYFACTS_ATTEMPTS):
             with self._rate_lock:
                 now = time.time()
@@ -996,17 +1049,20 @@ class EdgarProvider(DataProvider):
                     return resp.json()
                 if resp.status_code == 404:
                     return {}
-            except Exception:
-                pass
+                reason = f"HTTP {resp.status_code}"
+            except Exception as e:
+                reason = type(e).__name__
             if attempt + 1 < self.COMPANYFACTS_ATTEMPTS:
                 time.sleep(2 ** attempt)
         with self._rate_lock:
             self.companyfacts_failures += 1
-            failures = self.companyfacts_failures
-        if failures > self.MAX_COMPANYFACTS_FAILURES:
-            # Many failures after retries means SEC is down or blocking us: stop now (each failure costs
-            # up to ~48 s), so the run fails and alarms well inside the 900 s Lambda timeout.
-            raise ProviderError(f"companyfacts failed {failures} times after retries: SEC unavailable")
+            self.companyfacts_failure_reasons[reason] = self.companyfacts_failure_reasons.get(reason, 0) + 1
+            failures, attempts = self.companyfacts_failures, self.companyfacts_attempts
+        if attempts >= self.BREAKER_MIN_ATTEMPTS and failures / attempts > self.BREAKER_MAX_FAILURE_RATE:
+            # SEC is down or blocking us: stop now (each failure costs up to ~48 s), so the run fails
+            # and alarms well inside the 900 s Lambda timeout.
+            raise ProviderError(f"companyfacts failed {failures} of {attempts} requests after retries "
+                                f"({self.companyfacts_failure_reasons}): SEC unavailable")
         return {}
 
     def _build_from_companyfacts(self, pairs: list) -> list:
@@ -1188,7 +1244,9 @@ class EdgarProvider(DataProvider):
         """Counts for the Step 1 metadata: where each company's data came from and what was dropped."""
         return {"off_frame": self.off_frame_stats, "backfill": self.backfill_stats,
                 "stale_excluded": self.stale_excluded, "ttm": self.ttm_stats,
-                "companyfacts_failures": self.companyfacts_failures}
+                "companyfacts_failures": self.companyfacts_failures,
+                "companyfacts_attempts": self.companyfacts_attempts,
+                "companyfacts_failure_reasons": self.companyfacts_failure_reasons}
 
     def _apply_period_end(self, results: list) -> list:
         """
@@ -1236,30 +1294,19 @@ class EdgarProvider(DataProvider):
 
         COMPANYFACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json"
 
-        # Identify stocks needing backfill (missing key income/cash flow metrics)
-        needs_backfill = []
-        for stock in results:
-            cik = self._ticker_to_cik.get(stock.symbol)
-            if not cik:
-                continue
-            # Only backfill if we have shares (needed for per-share calc) but missing key metrics
-            if getattr(stock, 'eps', None) is not None:
-                # Has EPS, so has shares+net_income. Check if FCF or operating margin missing
-                needs = getattr(stock, 'fcf_per_share', None) is None or getattr(stock, 'operating_margin', None) is None
-            else:
-                # Has balance sheet but missing income metrics entirely
-                needs = getattr(stock, 'quick_ratio', None) is not None
-            # The interest-coverage override only matters when D/E fails (> 1.0)
-            needs = needs or self._needs_icr(stock)
-            if needs:
-                needs_backfill.append((stock, cik))
+        # Every frames-built company is read once from its own filings: the frames carry no filing
+        # dates, so a restatement (spin-off, discontinued operation) is only visible here, and the
+        # same read fills metrics the frames could not give.
+        needs_backfill = [(stock, self._ticker_to_cik[stock.symbol]) for stock in results
+                          if self._ticker_to_cik.get(stock.symbol)]
         if not needs_backfill:
             print(f"  Backfill: No stocks need companyfacts backfill")
             return results
 
         print(f"  Backfill: {len(needs_backfill)} stocks need companyfacts data...")
         self.backfill_stats = {"needed": len(needs_backfill), "fcf_per_share": 0, "operating_margin": 0,
-                               "eps": 0, "revenue_per_share": 0, "interest_coverage_ratio": 0}
+                               "eps": 0, "revenue_per_share": 0, "interest_coverage_ratio": 0,
+                               "restated_rebuilt": 0}
         stats_lock = threading.Lock()
         def recovered(field: str):
             with stats_lock:
@@ -1287,6 +1334,16 @@ class EdgarProvider(DataProvider):
             latest_end = self._latest_ends.get(cik) or facts_end
             if getattr(stock, "period_end", None) is None:
                 stock.period_end = latest_end
+            if restated_since_annual(facts, latest_end):
+                # The frame TTMs combine an annual on the old basis with restated quarters: rebuild
+                # every value from the company's own filings (restated TTMs become None).
+                rebuilt = self._assemble(stock.symbol, cik, values_from_companyfacts(facts, latest_end))
+                for name in StockFundamentals.__dataclass_fields__:
+                    if name not in ("symbol", "company_name", "period_end"):
+                        setattr(stock, name, getattr(rebuilt, name) if rebuilt is not None else None)
+                stock._shares = getattr(rebuilt, "_shares", None)
+                recovered("restated_rebuilt")
+                return
             # Shares: the count this record's other per-share values were divided by; else the count
             # dated at the latest period. The old "newest CommonStockSharesOutstanding at any date" gave
             # DUOL one share class (16.65M of 49.84M), so its FCF per share was 3x FMP's (2026-12-01).

@@ -198,8 +198,8 @@ def test_icr_is_recovered_from_companyfacts_only_for_stocks_with_de_above_one(mo
     leveraged, low = _stock("LEV", 2.0), _stock("LOW", 0.5)
     prov._backfill_missing_from_companyfacts([leveraged, low])
     assert leveraged.interest_coverage_ratio == pytest.approx((80 + 80 - 60) / (16 + 16 - 12))   # 100 / 20
-    assert low.interest_coverage_ratio is None                      # D/E <= 1: no override needed, no fetch
-    assert requests_mock.call_count == 1
+    assert low.interest_coverage_ratio is None                      # D/E <= 1: no override needed
+    assert requests_mock.call_count == 2    # round 6: every frames-built company is read (restatement check)
 
 
 # ---------- balance sheet: same period as the TTM (newly found, same class) ----------
