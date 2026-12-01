@@ -101,6 +101,7 @@ class StockFundamentals:
 
     # === Per-Share Metrics ===
     eps: Optional[float] = None  # Earnings per share (TTM)
+    eps_basis: Optional[str] = None  # reported (company's 4-quarter EPS), computed (net income / shares), computed_split
     revenue_per_share: Optional[float] = None
     fcf_per_share: Optional[float] = None  # Free cash flow per share
 

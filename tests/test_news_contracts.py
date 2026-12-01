@@ -313,8 +313,7 @@ INTU, HELIOS, ISRG = 896878, 1024795, 1035267
 def _edgar_provider(monkeypatch):
     sys.path.insert(0, os.path.join(LAMBDAS_DIR, "fundamentals-fetcher"))
     from providers import edgar_provider
-    prov = edgar_provider.EdgarProvider.__new__(edgar_provider.EdgarProvider)
-    prov._frame_ends = {}
+    prov = edgar_provider.EdgarProvider()
     prov._latest_ends = {}
     prov._latest_quarter = "CY2026Q3"
     return prov

@@ -321,7 +321,7 @@ def test_operating_income_and_pretax_income_are_never_combined():
 def test_prior_year_ttm_comes_from_the_same_tag_as_the_current_one():
     """Current revenue only under tag 2; tag 1 has a prior-year TTM. Growth must not compare tag 2 now
     with tag 1 a year ago."""
-    t1, t2 = ep.REVENUE_TAGS[0], ep.REVENUE_TAGS[1]
+    t1, t2 = ep.REVENUE_SOURCES[0][0], ep.REVENUE_SOURCES[3][0]     # Revenues; contract revenue
     f = {"facts": {"us-gaap": {
         t1: {"units": {"USD": [_e("10-K", "2024-01-01", "2024-12-31", 500), _e("10-Q", "2025-01-01", "2025-09-30", 400),
                                _e("10-Q", "2024-01-01", "2024-09-30", 380)]}},
@@ -329,8 +329,8 @@ def test_prior_year_ttm_comes_from_the_same_tag_as_the_current_one():
                                _e("10-Q", "2025-01-01", "2025-09-30", 800)]}},
         "NetIncomeLoss": {"units": {"USD": [_e("10-Q", "2026-01-01", "2026-09-30", 1)]}}}}}
     v = ep.values_from_companyfacts(f, "2026-09-30")
-    assert v["revenue"] == 1100                       # tag 2: 1000 + 900 - 800
-    assert v["prev_revenue"] is None                  # base code: 520 from tag 1
+    assert v["revenue"] == 1100                       # contract revenue: 1000 + 900 - 800
+    assert v["prev_revenue"] is None                  # never Revenues a year ago (520)
 
 
 @pytest.mark.regression
@@ -401,7 +401,7 @@ def _q(cik, y, q, val):
 def test_frames_prior_year_revenue_uses_the_tag_of_the_current_revenue(monkeypatch, requests_mock):
     """CIK 1: current revenue only under tag 2 (4 quarters to 2026Q3); prior year only under tag 1.
     Growth must not compare tag 2 now with tag 1 a year ago: prev_revenue is None."""
-    t1, t2 = ep.REVENUE_TAGS[0], ep.REVENUE_TAGS[1]
+    t1, t2 = ep.REVENUE_SOURCES[0][0], ep.REVENUE_SOURCES[3][0]
     db = {t2: {"CY2025Q4": [_q(1, 2025, 4, 10)], "CY2026Q1": [_q(1, 2026, 1, 11)],
                "CY2026Q2": [_q(1, 2026, 2, 12)], "CY2026Q3": [_q(1, 2026, 3, 13)]},
           t1: {"CY2024Q4": [_q(1, 2024, 4, 5)], "CY2025Q1": [_q(1, 2025, 1, 5)],
@@ -419,10 +419,10 @@ def test_frames_prior_year_revenue_uses_the_tag_of_the_current_revenue(monkeypat
     prov = ep.EdgarProvider()
     prov._latest_quarter, prov._lq_year, prov._lq_q = "CY2026Q3", 2026, 3
     prov._latest_ends, prov._ttm_tag, prov.ttm_stats = {1: "2026-09-30"}, {}, {}
-    current = prov._build_ttm("revenue", ep.REVENUE_TAGS)
-    prior = prov._build_ttm("prev_revenue", ep.REVENUE_TAGS, shift_years=1, same_tag_as="revenue")
-    assert current == {1: 46} and prov._ttm_tag["revenue"][1] == t2
-    assert prior == {}                                         # base code: {1: 20} from tag 1
+    current = prov._build_source_ttm("revenue", ep.REVENUE_SOURCES)
+    prior = prov._build_source_ttm("prev_revenue", ep.REVENUE_SOURCES, shift_years=1, same_source_as="revenue")
+    assert current == {1: 46} and prov._ttm_tag["revenue"][1] == 3
+    assert prior == {}                                         # never Revenues a year ago (20)
 
 
 # ---------- Up-C share count (FLOC, 2026-12-01) ----------
@@ -479,3 +479,45 @@ def test_a_share_count_under_one_million_is_treated_as_missing():
     f = {"facts": {"us-gaap": {"WeightedAverageNumberOfSharesOutstandingBasic": {"units": {"shares": [
         {"form": "10-Q", "start": "2026-07-06", "end": "2026-10-04", "val": 7_168, "filed": "2026-11-13"}]}}}}}
     assert ep.shares_at(f, "2026-10-04") is None
+
+
+
+# ---------- revenue sources and EPS basis (2026-12-01) ----------
+
+def _rev(tag, now, prior_ytd, annual):
+    return {tag: {"units": {"USD": [_e("10-Q", "2026-01-01", "2026-09-30", now), _e("10-Q", "2025-01-01", "2025-09-30", prior_ytd),
+                                    _e("10-K", "2025-01-01", "2025-12-31", annual)]}}}
+
+
+@pytest.mark.regression
+def test_total_revenues_outrank_contract_revenue():
+    """AMT (2026-09-30): Revenues $11,010M vs contract revenue $850M; base code used the $850M."""
+    f = {"facts": {"us-gaap": {**_rev("Revenues", 8000, 7500, 10510),
+                               **_rev("RevenueFromContractWithCustomerExcludingAssessedTax", 600, 550, 800)}}}
+    assert ep.source_ttm(f, ep.REVENUE_SOURCES, "2026-09-30")[0] == 11010
+
+
+@pytest.mark.regression
+def test_bank_revenue_is_net_interest_income_plus_noninterest_income():
+    """BKU: net interest income $1,023M + noninterest income $104M; base code used a $25M fee tag."""
+    f = {"facts": {"us-gaap": {**_rev("InterestIncomeExpenseNet", 770, 750, 1003),
+                               **_rev("NoninterestIncome", 80, 76, 100),
+                               **_rev("RevenueFromContractWithCustomerIncludingAssessedTax", 19, 18, 24)}}}
+    value, source = ep.source_ttm(f, ep.REVENUE_SOURCES, "2026-09-30")
+    assert value == 1023 + 104 and ep.REVENUE_SOURCES[source] == ("InterestIncomeExpenseNet", "NoninterestIncome")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("reported,computed,ni,rps,expected", [
+    (2.35, 1.00, 98.0, 57.1, (2.35, "reported")),     # WAT: share count changed after a merger
+    (1.36, 0.63, 57.3, 20.0, (1.36, "reported")),     # FLOC
+    (-284.98, -0.49, -10.0, 0.5, (-0.49, "computed_split")),  # 580x apart: per-share figures span a split
+    (168.16, 9.65, 3000.0, 80.0, (9.65, "computed_split")),     # BKNG 2026: split mid-year
+    (-3.0, -2.5, -10.0, 0.5, (-3.0, "reported")),      # a loss larger than revenue is normal (biotech)
+    (40.0, 30.0, 50.0, 30.0, (30.0, "computed")),      # a profit larger than revenue per share
+    (-1.0, 2.0, 50.0, 30.0, (2.0, "computed")),       # wrong sign vs net income
+    (None, 3.0, 30.0, 40.0, (3.0, "computed")),
+    (None, None, None, None, (None, None)),
+])
+def test_reported_eps_is_used_when_plausible(reported, computed, ni, rps, expected):
+    assert ep.pick_eps(reported, computed, ni, rps) == expected

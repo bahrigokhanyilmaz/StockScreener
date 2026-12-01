@@ -82,7 +82,7 @@ def ttm_ending_at_latest(periods: list, rows: dict, annual, latest_end, shift_ye
 
 # Tags whose latest 10-Q/10-K period end defines "the company's latest reported quarter" in companyfacts.
 FACTS_PERIOD_TAGS = ("NetIncomeLoss", "NetIncomeLossAvailableToCommonStockholdersBasic", "Revenues",
-                     "RevenueFromContractWithCustomerExcludingAssessedTax",
+                     "RevenueFromContractWithCustomerExcludingAssessedTax", "InterestIncomeExpenseNet",
                      "OperatingIncomeLoss", "NetCashProvidedByUsedInOperatingActivities")
 # Annual reports: 10-K (domestic), 10-KT (transition), 20-F / 40-F (foreign private issuers).
 ANNUAL_FORMS = ("10-K", "10-KT", "20-F", "40-F")
@@ -92,8 +92,27 @@ PERIODIC_FORMS = ("10-Q",) + ANNUAL_FORMS
 # JLL tags quarterly net income only as NetIncomeLossAvailableToCommonStockholdersBasic (recorded
 # 2026-12-01); its NetIncomeLoss exists only in the 10-K.
 NET_INCOME_TAGS = ("NetIncomeLoss", "NetIncomeLossAvailableToCommonStockholdersBasic")
-REVENUE_TAGS = ("RevenueFromContractWithCustomerExcludingAssessedTax", "Revenues",
-                "RevenueFromContractWithCustomerIncludingAssessedTax")
+# Revenue sources. A source is one tag or a sum of tags for the same period. Revenue is the LARGEST
+# of the total-revenue candidates for the period (a part of revenue is never larger than the whole),
+# and the prior-year TTM uses the same source. Which tag holds the total varies by company:
+# - AMT (REIT): Revenues $11,010M; contract revenue (ASC 606, excludes lease income) $850M.
+# - VRRM: contract revenue $1,004M; its Revenues line is a $114M subset.
+# - Banks file no total line: net interest income + noninterest income (BKU $1,023M + $104M; its
+#   contract-revenue tag is $25M of fees).
+# Contract revenue INCLUDING excise taxes is a last resort only: it overstates revenue for companies
+# that collect such taxes. (All recorded 2026-12-01.)
+REVENUE_SOURCES = (
+    ("Revenues",),
+    ("RevenuesNetOfInterestExpense",),
+    ("InterestIncomeExpenseNet", "NoninterestIncome"),
+    ("RevenueFromContractWithCustomerExcludingAssessedTax",),
+    ("RevenueFromContractWithCustomerIncludingAssessedTax",),
+)
+REVENUE_LAST_RESORT = frozenset({4})      # used only when no other source has a TTM
+# EPS: the company's reported per-share earnings over the last 4 quarters (the standard TTM EPS, as
+# quote services show it). Net income / shares is the fallback; it is wrong after a large change in
+# share count (WAT after its merger: $1.00 vs reported $2.35).
+EPS_SOURCES = (("EarningsPerShareDiluted",), ("EarningsPerShareBasic",))
 OPERATING_INCOME_TAGS = ("OperatingIncomeLoss",
                          "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest")
 OPERATING_CF_TAGS = ("NetCashProvidedByUsedInOperatingActivities",
@@ -204,6 +223,43 @@ def ttm_and_tag(facts: dict, tags, latest_end: str, unit: str = "USD", only=None
     return None, None
 
 
+def choose_source(values: dict, largest: bool, last_resort=frozenset()):
+    """From {source index: TTM}: the largest (largest=True) or the first by index, preferring sources
+    outside `last_resort`. Returns (value, index) or (None, None)."""
+    if not values:
+        return None, None
+    preferred = {i: v for i, v in values.items() if i not in last_resort} or values
+    idx = max(preferred, key=lambda i: preferred[i]) if largest else min(preferred)
+    return preferred[idx], idx
+
+
+def source_ttm(facts: dict, sources, latest_end: str, unit: str = "USD", only=None,
+               largest: bool = False, last_resort=frozenset()):
+    """
+    (TTM, index of the source) ending at `latest_end`, or (None, None). A source's TTM exists when every
+    tag in it has one (a multi-tag source is their sum). Among sources with a TTM: the first in order,
+    or the largest when `largest` (see REVENUE_SOURCES). `only` restricts to one source index, so a
+    prior-year TTM uses the same source as the current one.
+    """
+    if not latest_end:
+        return None, None
+    values = {}
+    for idx, tags in enumerate(sources):
+        if only is not None and idx != only:
+            continue
+        parts = [ttm_from_companyfacts(facts, tag, unit, latest_end) for tag in tags]
+        if all(part is not None for part in parts):
+            values[idx] = sum(parts)
+            if not largest:
+                break
+    return choose_source(values, largest, last_resort)
+
+
+def revenue_ttm(facts: dict, latest_end: str, only=None):
+    """(revenue TTM, source index) by the REVENUE_SOURCES rule."""
+    return source_ttm(facts, REVENUE_SOURCES, latest_end, only=only, largest=True, last_resort=REVENUE_LAST_RESORT)
+
+
 def first_ttm(facts: dict, tags, latest_end: str, unit: str = "USD"):
     """The TTM of ttm_and_tag without the tag."""
     return ttm_and_tag(facts, tags, latest_end, unit)[0]
@@ -276,7 +332,7 @@ def values_from_companyfacts(facts: dict, latest_end: str) -> dict:
         if equity is not None:
             break
     net_income, ni_tag = ttm_and_tag(facts, NET_INCOME_TAGS, latest_end)
-    revenue, rev_tag = ttm_and_tag(facts, REVENUE_TAGS, latest_end)
+    revenue, rev_source = revenue_ttm(facts, latest_end)
     operating_income, oi_tag = ttm_and_tag(facts, OPERATING_INCOME_TAGS, latest_end)
 
     def prior(tags, tag):
@@ -290,7 +346,9 @@ def values_from_companyfacts(facts: dict, latest_end: str) -> dict:
         "capex": first_ttm(facts, CAPEX_TAGS, latest_end),
         "interest_expense": first_ttm(facts, INTEREST_EXPENSE_TAGS, latest_end),
         "prev_net_income": prior(NET_INCOME_TAGS, ni_tag),
-        "prev_revenue": prior(REVENUE_TAGS, rev_tag),
+        "prev_revenue": (revenue_ttm(facts, prior_end, only=rev_source)[0]
+                         if prior_end and rev_source is not None else None),
+        "eps_reported": source_ttm(facts, EPS_SOURCES, latest_end, unit="USD/shares")[0],
         "prev_operating_income": prior(OPERATING_INCOME_TAGS, oi_tag),
         "stockholders_equity": equity,
         "liabilities": instant_at(facts, "Liabilities", latest_end),
@@ -325,6 +383,38 @@ def ciks_with_periodic_filings(form_idx: str, cutoff_ordinal: int) -> set:
         if filed >= cutoff_ordinal:
             out.add(cik)
     return out
+
+
+EPS_CONFLICT_RATIO = 10
+
+
+def pick_eps(reported, computed, net_income, revenue_per_share):
+    """
+    (EPS, basis). The company's reported EPS over the last 4 quarters is the standard TTM EPS and is
+    used when it is plausible: it has the sign of net income, and a profit is not larger than revenue
+    per share (that is a scaling or tagging error in the filing). Otherwise
+    net income / shares. basis: "reported", "computed", "computed_split" or None.
+    When both exist and differ more than EPS_CONFLICT_RATIO times, the reported per-share figures mix
+    periods before and after a stock split (BKNG 2026: Q3 2025 EPS $84.41, 2026 quarters $1-4; the
+    derived TTM is $168, net income / today's shares $9.65). Dollar amounts and today's share count do
+    not mix, and implausible share counts are already rejected (MIN_SHARES), so the computed EPS is
+    used (basis "computed_split"). Share-count changes without a split give 2-3x and keep the
+    reported figure (FLOC 1.36 vs 0.63, WAT 2.35 vs 1.00).
+    """
+    if reported is not None and computed:
+        ratio = abs(reported) / abs(computed)
+        if ratio > EPS_CONFLICT_RATIO or ratio < 1 / EPS_CONFLICT_RATIO:
+            return computed, "computed_split"
+    plausible = reported is not None
+    if plausible and net_income is not None and net_income != 0 and (reported > 0) != (net_income > 0):
+        plausible = False
+    if plausible and revenue_per_share and reported > 0 and reported > revenue_per_share:
+        plausible = False        # a profit larger than all revenue (a loss larger than revenue is normal)
+    if plausible:
+        return reported, "reported"
+    if computed is not None:
+        return computed, "computed"
+    return None, None
 
 class EdgarProvider(DataProvider):
     """
@@ -373,6 +463,7 @@ class EdgarProvider(DataProvider):
         self.backfill_stats: dict = {}            # companyfacts recoveries by field (see backfill)
         self.off_frame_stats: dict = {}           # companies built from their own filings (see _build_from_companyfacts)
         self._ttm_tag: dict = {}                  # metric -> {cik: tag} chosen by _build_ttm
+        self._frame_cache: dict = {}              # (namespace, tag, unit, frame) -> rows, one download per run
         self._rate_lock = threading.Lock()
         self._request_times: list = []
         self.companyfacts_failures = 0             # companyfacts requests that failed after all retries
@@ -417,6 +508,12 @@ class EdgarProvider(DataProvider):
         Remembers each company's end date in the latest-quarter frame (`_latest_ends`); parallel
         callers pass record_latest=False and call _record_latest_ends in a fixed order instead.
         """
+        cache_key = (namespace, xbrl_tag, unit, frame)
+        if cache_key in self._frame_cache:
+            result = self._frame_cache[cache_key]
+            if record_latest:
+                self._record_latest_ends(frame, result)
+            return result
         url = f"{self.EDGAR_BASE_URL}/{namespace}/{xbrl_tag}/{unit}/{frame}.json"
         try:
             response = http_requests.get(url, headers=self.HEADERS, timeout=30)
@@ -428,6 +525,7 @@ class EdgarProvider(DataProvider):
                 if cik is None or val is None:
                     continue
                 result[cik] = (val, end)
+            self._frame_cache[cache_key] = result      # a frame is downloaded once per run
             if record_latest:
                 self._record_latest_ends(frame, result)
             return result
@@ -469,7 +567,8 @@ class EdgarProvider(DataProvider):
             if quarter == 0:
                 quarter, year = 4, year - 1
         return out[::-1]
-    def _build_ttm(self, label: str, tags: list, shift_years: int = 0, same_tag_as: str = None) -> dict:
+    def _build_ttm(self, label: str, tags: list, shift_years: int = 0, same_tag_as: str = None,
+                   unit: str = "USD") -> dict:
         """
         TTM per company for one metric (tags merged, first tag wins), ending at the latest
         reported quarter (shift_years=1: one year earlier, for the YoY comparison).
@@ -485,7 +584,7 @@ class EdgarProvider(DataProvider):
         frames = [f"CY{y}Q{q}" for y, q in wanted] + [f"CY{q4_year}"]
         jobs = [(tag, frame) for frame in frames for tag in tags]
         with ThreadPoolExecutor(max_workers=4) as pool:
-            fetched = list(pool.map(lambda job: self._frame_rows(job[0], "USD", job[1], record_latest=False), jobs))
+            fetched = list(pool.map(lambda job: self._frame_rows(job[0], unit, job[1], record_latest=False), jobs))
         by_tag = {tag: {frame: {} for frame in frames} for tag in tags}
         for (tag, frame), got in zip(jobs, fetched):
             self._record_latest_ends(frame, got)
@@ -532,6 +631,45 @@ class EdgarProvider(DataProvider):
               f"(direct {stats['direct']}, derived Q4 {stats['derived_q4']}, "
               f"no TTM {stats['missing']}, period mismatch {stats['misaligned']})")
         return result
+    def _build_source_ttm(self, label: str, sources, shift_years: int = 0, unit: str = "USD",
+                          same_source_as: str = None, largest: bool = False, last_resort=frozenset()) -> dict:
+        """
+        TTM per company from ordered `sources` (see REVENUE_SOURCES): each tag's own TTM is built once,
+        then per company the first source whose tags all have a TTM wins (a multi-tag source is their
+        sum). The chosen source index is kept in self._ttm_tag[label]; `same_source_as` makes a
+        prior-year TTM use the source the current one used.
+        """
+        tags = []
+        for src in sources:
+            for tag in src:
+                if tag not in tags:
+                    tags.append(tag)
+        per_tag = {tag: self._build_ttm(f"{label}:{tag}", [tag], shift_years, unit=unit) for tag in tags}
+        chosen = self._ttm_tag.setdefault(label, {})
+        reference = self._ttm_tag.get(same_source_as, {}) if same_source_as else None
+        ciks = set()
+        for rows in per_tag.values():
+            ciks.update(rows)
+        result, by_source = {}, [0] * len(sources)
+        for cik in ciks:
+            candidates = range(len(sources)) if reference is None else [reference.get(cik)]
+            values = {}
+            for idx in candidates:
+                if idx is None:
+                    continue
+                parts = [per_tag[tag].get(cik) for tag in sources[idx]]
+                if all(part is not None for part in parts):
+                    values[idx] = sum(parts)
+            value, idx = choose_source(values, largest, last_resort)
+            if idx is not None:
+                result[cik] = value
+                chosen[cik] = idx
+                by_source[idx] += 1
+        self.ttm_stats[label] = {"companies": len(result),
+                                 "by_source": {"+".join(src): n for src, n in zip(sources, by_source)}}
+        print(f"    {label} (ordered sources): {len(result)} companies {self.ttm_stats[label]['by_source']}")
+        return result
+
     def _fetch_all_frames(self) -> dict[str, dict[int, float]]:
         """
         Fetch all metrics from the Frames API using proper TTM for income statement items.
@@ -555,7 +693,7 @@ class EdgarProvider(DataProvider):
         # Then validate which ones have adequate EDGAR coverage.
         # TTM = sum of most recent 4 quarters with data.
 
-        # Tag lists are module constants (NET_INCOME_TAGS, REVENUE_TAGS, ...), shared with companyfacts.
+        # Tag lists and ordered sources are module constants (NET_INCOME_TAGS, REVENUE_SOURCES, ...), shared with companyfacts.
 
         # Determine latest available quarter with adequate coverage
         # by testing NetIncomeLoss frames from newest to oldest
@@ -609,14 +747,17 @@ class EdgarProvider(DataProvider):
         # whose quarters cannot be assembled for that period gets no value here; the
         # companyfacts backfill may recover it, otherwise the field stays None (Missing Data = FAIL).
         all_data["net_income"] = self._build_ttm("net_income", NET_INCOME_TAGS)
-        all_data["revenue"] = self._build_ttm("revenue", REVENUE_TAGS)
+        all_data["revenue"] = self._build_source_ttm("revenue", REVENUE_SOURCES, largest=True,
+                                                     last_resort=REVENUE_LAST_RESORT)
+        all_data["eps_reported"] = self._build_source_ttm("eps_reported", EPS_SOURCES, unit="USD-per-shares")
         all_data["interest_expense"] = self._build_ttm("interest_expense", INTEREST_EXPENSE_TAGS)
         all_data["capex"] = self._build_ttm("capex", CAPEX_TAGS)
         all_data["operating_income"] = self._build_ttm("operating_income", OPERATING_INCOME_TAGS)
         all_data["operating_cash_flow"] = self._build_ttm("operating_cash_flow", OPERATING_CF_TAGS)
         # Prior TTM for YoY growth: the same derivation, one year earlier
+        all_data["prev_revenue"] = self._build_source_ttm("prev_revenue", REVENUE_SOURCES, shift_years=1,
+                                                          same_source_as="revenue")
         for metric_name, xbrl_tags in [("net_income", NET_INCOME_TAGS),
-                                        ("revenue", REVENUE_TAGS),
                                         ("operating_income", OPERATING_INCOME_TAGS)]:
             all_data[f"prev_{metric_name}"] = self._build_ttm(f"prev_{metric_name}", xbrl_tags, shift_years=1,
                                                               same_tag_as=metric_name)
@@ -943,7 +1084,9 @@ class EdgarProvider(DataProvider):
             return None
 
         # Calculate ratios
-        eps = net_income / shares if net_income is not None and shares and shares > 0 else None
+        computed_eps = net_income / shares if net_income is not None and shares and shares > 0 else None
+        revenue_per_share = revenue / shares if revenue and shares and shares > 0 else None
+        eps, eps_basis = pick_eps(v.get("eps_reported"), computed_eps, net_income, revenue_per_share)
         # D/E: (Total Liabilities - Current Liabilities) / Equity
         # Uses broadest tags (4,800+ coverage) instead of specific LongTermDebt (1,600)
         noncurrent_liabilities = None
@@ -1024,7 +1167,8 @@ class EdgarProvider(DataProvider):
             institutional_ownership=None,
             institutional_transactions=None,
             eps=eps,
-            revenue_per_share=revenue / shares if revenue and shares and shares > 0 else None,
+            eps_basis=eps_basis,
+            revenue_per_share=revenue_per_share,
             fcf_per_share=fcf_per_share,
             dividend_yield=None,
             payout_ratio=None,
@@ -1162,7 +1306,7 @@ class EdgarProvider(DataProvider):
             # Backfill operating income → operating margin
             if getattr(stock, 'operating_margin', None) is None:
                 op_income = first_ttm(facts, OPERATING_INCOME_TAGS, latest_end)
-                revenue = first_ttm(facts, REVENUE_TAGS, latest_end)
+                revenue = revenue_ttm(facts, latest_end)[0]
                 if op_income is not None and revenue and revenue > 0:
                     stock.operating_margin = round(op_income / revenue, 4)
                     recovered("operating_margin")
@@ -1177,13 +1321,18 @@ class EdgarProvider(DataProvider):
             # Backfill net income → EPS
             if getattr(stock, 'eps', None) is None:
                 net_income = first_ttm(facts, NET_INCOME_TAGS, latest_end)
-                if net_income is not None:
-                    stock.eps = round(net_income / shares, 4)
+                reported = source_ttm(facts, EPS_SOURCES, latest_end, unit="USD/shares")[0]
+                revenue = revenue_ttm(facts, latest_end)[0]
+                eps, basis = pick_eps(reported, net_income / shares if net_income is not None else None,
+                                      net_income, revenue / shares if revenue else None)
+                if eps is not None:
+                    stock.eps = round(eps, 4)
+                    stock.eps_basis = basis
                     recovered("eps")
 
             # Backfill revenue → revenue_per_share
             if getattr(stock, 'revenue_per_share', None) is None:
-                revenue = first_ttm(facts, REVENUE_TAGS, latest_end)
+                revenue = revenue_ttm(facts, latest_end)[0]
                 if revenue is not None and shares > 0:
                     stock.revenue_per_share = round(revenue / shares, 4)
                     recovered("revenue_per_share")
