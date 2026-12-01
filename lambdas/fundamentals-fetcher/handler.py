@@ -135,6 +135,8 @@ def handler(event, context):
             "provider": provider.name,
             "universe_size": len(universe),
             "stocks_with_data": len(results_dicts),
+            # Where each company's data came from and what was dropped (EDGAR provider only).
+            "provider_stats": provider.run_stats() if hasattr(provider, "run_stats") else {},
             "period_end_excluded": getattr(provider, "stale_excluded", {}),
             "duration_seconds": duration_seconds,
             "timestamp": end_time.isoformat(),

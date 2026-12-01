@@ -167,26 +167,43 @@ def ttm_from_entries(entries: list, latest_end: str):
 
 
 
-def first_ttm(facts: dict, tags, latest_end: str, unit: str = "USD"):
+# Tags that may be combined period by period: they report the same item (cash paid for capital
+# assets), so a 10-K under one and 10-Qs under another give one consistent TTM (CXT capex,
+# recorded 2026-12-01). Other lists are alternatives for different concepts (operating income vs
+# pretax income, net income vs net income to common, accrual vs cash interest) and are never mixed.
+COMBINABLE_TAGS = frozenset(CAPEX_TAGS)
+COMBINED = "__combined__"
+
+
+def ttm_and_tag(facts: dict, tags, latest_end: str, unit: str = "USD", only=None):
     """
-    TTM ending at `latest_end`: from the first tag in `tags` that gives one on its own; else from the
-    tags' entries combined, one entry per exact (start, end) period, the earlier tag winning. The
-    combined case covers a company that files the same item under one tag in its 10-K and another in
-    its 10-Qs (CXT capex: PaymentsToAcquirePropertyPlantAndEquipment in the 10-K,
-    PaymentsForCapitalImprovements in the 10-Qs, recorded 2026-12-01). The period rules are the same
-    either way, so periods are never mixed.
+    (TTM ending at `latest_end`, the tag it came from) or (None, None). The first tag that gives a
+    TTM on its own wins; if none does and every tag in `tags` is in COMBINABLE_TAGS, their entries
+    are combined one per exact (start, end) period (tag COMBINED). `only` restricts the choice to
+    one tag (or COMBINED), so a prior-year TTM uses the same source as the current one.
     """
     if not latest_end:
-        return None
+        return None, None
     for tag in tags:
+        if only not in (None, tag):
+            continue
         value = ttm_from_companyfacts(facts, tag, unit, latest_end)
         if value is not None:
-            return value
-    combined = {}
-    for tag in tags:
-        for entry in _facts_entries(facts, tag, unit):
-            combined.setdefault((entry["start"], entry["end"]), entry)
-    return ttm_from_entries(list(combined.values()), latest_end)
+            return value, tag
+    if only in (None, COMBINED) and len(tags) > 1 and set(tags) <= COMBINABLE_TAGS:
+        combined = {}
+        for tag in tags:
+            for entry in _facts_entries(facts, tag, unit):
+                combined.setdefault((entry["start"], entry["end"]), entry)
+        value = ttm_from_entries(list(combined.values()), latest_end)
+        if value is not None:
+            return value, COMBINED
+    return None, None
+
+
+def first_ttm(facts: dict, tags, latest_end: str, unit: str = "USD"):
+    """The TTM of ttm_and_tag without the tag."""
+    return ttm_and_tag(facts, tags, latest_end, unit)[0]
 
 
 def instant_at(facts: dict, tag: str, end: str, unit: str = "USD", namespace: str = "us-gaap"):
@@ -252,16 +269,23 @@ def values_from_companyfacts(facts: dict, latest_end: str) -> dict:
         equity = instant_at(facts, tag, latest_end)
         if equity is not None:
             break
+    net_income, ni_tag = ttm_and_tag(facts, NET_INCOME_TAGS, latest_end)
+    revenue, rev_tag = ttm_and_tag(facts, REVENUE_TAGS, latest_end)
+    operating_income, oi_tag = ttm_and_tag(facts, OPERATING_INCOME_TAGS, latest_end)
+
+    def prior(tags, tag):
+        # Growth compares like with like: the prior-year TTM comes from the same tag.
+        return ttm_and_tag(facts, tags, prior_end, only=tag)[0] if prior_end and tag else None
     return {
-        "net_income": first_ttm(facts, NET_INCOME_TAGS, latest_end),
-        "revenue": first_ttm(facts, REVENUE_TAGS, latest_end),
-        "operating_income": first_ttm(facts, OPERATING_INCOME_TAGS, latest_end),
+        "net_income": net_income,
+        "revenue": revenue,
+        "operating_income": operating_income,
         "operating_cash_flow": first_ttm(facts, OPERATING_CF_TAGS, latest_end),
         "capex": first_ttm(facts, CAPEX_TAGS, latest_end),
         "interest_expense": first_ttm(facts, INTEREST_EXPENSE_TAGS, latest_end),
-        "prev_net_income": first_ttm(facts, NET_INCOME_TAGS, prior_end) if prior_end else None,
-        "prev_revenue": first_ttm(facts, REVENUE_TAGS, prior_end) if prior_end else None,
-        "prev_operating_income": first_ttm(facts, OPERATING_INCOME_TAGS, prior_end) if prior_end else None,
+        "prev_net_income": prior(NET_INCOME_TAGS, ni_tag),
+        "prev_revenue": prior(REVENUE_TAGS, rev_tag),
+        "prev_operating_income": prior(OPERATING_INCOME_TAGS, oi_tag),
         "stockholders_equity": equity,
         "liabilities": instant_at(facts, "Liabilities", latest_end),
         "assets_current": instant_at(facts, "AssetsCurrent", latest_end),
@@ -342,8 +366,10 @@ class EdgarProvider(DataProvider):
         self.ttm_stats: dict = {}                 # per metric: companies by TTM source (see _build_ttm)
         self.backfill_stats: dict = {}            # companyfacts recoveries by field (see backfill)
         self.off_frame_stats: dict = {}           # companies built from their own filings (see _build_from_companyfacts)
+        self._ttm_tag: dict = {}                  # metric -> {cik: tag} chosen by _build_ttm
         self._rate_lock = threading.Lock()
         self._request_times: list = []
+        self.companyfacts_failures = 0             # companyfacts requests that failed after all retries
 
     @property
     def name(self) -> str:
@@ -436,7 +462,7 @@ class EdgarProvider(DataProvider):
             if quarter == 0:
                 quarter, year = 4, year - 1
         return out[::-1]
-    def _build_ttm(self, label: str, tags: list, shift_years: int = 0) -> dict:
+    def _build_ttm(self, label: str, tags: list, shift_years: int = 0, same_tag_as: str = None) -> dict:
         """
         TTM per company for one metric (tags merged, first tag wins), ending at the latest
         reported quarter (shift_years=1: one year earlier, for the YoY comparison).
@@ -468,15 +494,19 @@ class EdgarProvider(DataProvider):
             # different tags in its 10-K and 10-Qs). ttm_ending_at_latest checks the period chain
             # either way, so periods are never mixed.
             value, source = None, "missing"
-            candidates = [by_tag[tag] for tag in tags]
-            if len(tags) > 1:
+            candidates = [(tag, by_tag[tag]) for tag in tags]
+            if len(tags) > 1 and set(tags) <= COMBINABLE_TAGS:
                 merged = {frame: {} for frame in frames}
-                for frames_of_tag in candidates:
+                for _tag, frames_of_tag in candidates:
                     for frame, got in frames_of_tag.items():
                         if cik in got:
                             merged[frame].setdefault(cik, got[cik])
-                candidates.append(merged)
-            for frames_of_tag in candidates:
+                candidates.append((COMBINED, merged))
+            if same_tag_as is not None:       # prior-year TTM: the tag the current TTM used
+                chosen = self._ttm_tag.get(same_tag_as, {}).get(cik)
+                candidates = [c for c in candidates if c[0] == chosen]
+            used = None
+            for used, frames_of_tag in candidates:
                 rows = {key: frames_of_tag[f"CY{key[0]}Q{key[1]}"].get(cik) for key in wanted}
                 annual = frames_of_tag[f"CY{q4_year}"].get(cik)
                 if annual is None and not any(rows.values()):
@@ -484,6 +514,8 @@ class EdgarProvider(DataProvider):
                 value, source = ttm_ending_at_latest(periods, rows, annual, self._latest_ends.get(cik), shift_years)
                 if value is not None:
                     break
+            if value is not None:
+                self._ttm_tag.setdefault(label, {})[cik] = used
             if cik in self._latest_ends:      # stats describe companies with a latest-quarter row
                 stats[source] += 1
             if value is not None:
@@ -564,6 +596,7 @@ class EdgarProvider(DataProvider):
 
         self._lq_year, self._lq_q = lq_year, lq_q
         self.ttm_stats = {}
+        self._ttm_tag = {}      # metric -> {cik: tag the TTM came from}; prior-year TTMs reuse it
         print(f"  TTM quarters: {[f'CY{y}Q{q}' for y, q in self._quarters_ending(lq_year, lq_q)]}")
         # Every TTM ends at the company's latest reported quarter (see _build_ttm). A company
         # whose quarters cannot be assembled for that period gets no value here; the
@@ -578,7 +611,8 @@ class EdgarProvider(DataProvider):
         for metric_name, xbrl_tags in [("net_income", NET_INCOME_TAGS),
                                         ("revenue", REVENUE_TAGS),
                                         ("operating_income", OPERATING_INCOME_TAGS)]:
-            all_data[f"prev_{metric_name}"] = self._build_ttm(f"prev_{metric_name}", xbrl_tags, shift_years=1)
+            all_data[f"prev_{metric_name}"] = self._build_ttm(f"prev_{metric_name}", xbrl_tags, shift_years=1,
+                                                              same_tag_as=metric_name)
         # =============================================
         # BALANCE SHEET: latest quarter instant only. A prior-quarter balance sheet is never used
         # in its place: ratios would combine a balance sheet a quarter older than the TTM.
@@ -739,12 +773,17 @@ class EdgarProvider(DataProvider):
             stock = self._assemble(symbol, cik, {key: rows.get(cik) for key, rows in all_frames.items()})
             if stock is not None:
                 results.append(stock)
+            else:
+                off_frame.append((symbol, cik))   # in the latest frame for another metric only
 
         print(f"  Built fundamentals for {len(results)}/{len(symbols)} stocks")
 
         # Backfill stocks with missing metrics from non-standard fiscal years
         self._backfill_missing_from_companyfacts(results)
         results.extend(self._build_from_companyfacts(off_frame))
+        if requested_ciks and len(results) < self.MIN_BUILT_SHARE * len(requested_ciks):
+            raise ProviderError(f"Step 1 built {len(results)} of {len(requested_ciks)} companies "
+                                f"(floor {self.MIN_BUILT_SHARE:.0%}); companyfacts failures: {self.companyfacts_failures}")
         # Every stock carries the end date of its latest quarter; fundamentals older than
         # EDGAR_MAX_AGE_DAYS (or undated) are not passed on as current.
         results = self._apply_period_end(results)
@@ -774,23 +813,36 @@ class EdgarProvider(DataProvider):
 
     COMPANYFACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json"
 
+    COMPANYFACTS_ATTEMPTS = 3        # a 429, 5xx or network error is retried (1 s, then 2 s back-off)
+
     def _fetch_companyfacts(self, cik: int) -> dict:
-        """One company's companyfacts JSON, at most 9 requests per second across threads (SEC allows 10); {} on failure."""
+        """
+        One company's companyfacts JSON, at most 9 requests per second across threads (SEC allows 10).
+        {} when the company has none (404) or every attempt failed; failures are counted in
+        `self.companyfacts_failures` so a burst of errors is visible in the Step 1 metadata.
+        """
+        for attempt in range(self.COMPANYFACTS_ATTEMPTS):
+            with self._rate_lock:
+                now = time.time()
+                while self._request_times and now - self._request_times[0] > 1.0:
+                    self._request_times.pop(0)
+                if len(self._request_times) >= 9:
+                    wait = 1.0 - (now - self._request_times[0])
+                    if wait > 0:
+                        time.sleep(wait)
+                self._request_times.append(time.time())
+            try:
+                resp = http_requests.get(self.COMPANYFACTS_URL.format(cik=cik), headers=self.HEADERS, timeout=15)
+                if resp.status_code == 200:
+                    return resp.json()
+                if resp.status_code == 404:
+                    return {}
+            except Exception:
+                pass
+            if attempt + 1 < self.COMPANYFACTS_ATTEMPTS:
+                time.sleep(2 ** attempt)
         with self._rate_lock:
-            now = time.time()
-            while self._request_times and now - self._request_times[0] > 1.0:
-                self._request_times.pop(0)
-            if len(self._request_times) >= 9:
-                wait = 1.0 - (now - self._request_times[0])
-                if wait > 0:
-                    time.sleep(wait)
-            self._request_times.append(time.time())
-        try:
-            resp = http_requests.get(self.COMPANYFACTS_URL.format(cik=cik), headers=self.HEADERS, timeout=15)
-            if resp.status_code == 200:
-                return resp.json()
-        except Exception:
-            pass
+            self.companyfacts_failures += 1
         return {}
 
     def _build_from_companyfacts(self, pairs: list) -> list:
@@ -823,10 +875,7 @@ class EdgarProvider(DataProvider):
         built = []
         with ThreadPoolExecutor(max_workers=8) as pool:
             for future in as_completed([pool.submit(build, pair) for pair in pairs]):
-                try:
-                    outcome, stock = future.result()
-                except Exception:
-                    outcome, stock = "no_facts", None
+                outcome, stock = future.result()       # an exception here is a bug: let the run fail
                 with lock:
                     self.off_frame_stats[outcome] += 1
                 if stock is not None:
@@ -953,6 +1002,16 @@ class EdgarProvider(DataProvider):
         # backfill reuses it so one record never mixes share counts (not serialized: not a field).
         stock._shares = shares if shares and shares > 0 else None
         return stock
+
+    # A run that builds fewer than this share of its universe failed somewhere (SEC errors, a parsing
+    # change); it raises instead of passing a partial market on. 4,392 of 4,663 (94%) on 2026-12-01.
+    MIN_BUILT_SHARE = 0.85
+
+    def run_stats(self) -> dict:
+        """Counts for the Step 1 metadata: where each company's data came from and what was dropped."""
+        return {"off_frame": self.off_frame_stats, "backfill": self.backfill_stats,
+                "stale_excluded": self.stale_excluded, "ttm": self.ttm_stats,
+                "companyfacts_failures": self.companyfacts_failures}
 
     def _apply_period_end(self, results: list) -> list:
         """

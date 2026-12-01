@@ -297,3 +297,64 @@ def test_universe_names_the_company_by_its_common_stock(requests_mock):
         "data": [[1004434, "AMG", "AMG", "NYSE"], [1004434, "AMG", "MGR", "NYSE"], [1004434, "AMG", "MGRB", "NYSE"]]})
     prov = ep.EdgarProvider()
     assert prov.get_stock_universe() == ["AMG"]
+
+
+# ---------- review findings (round 5) ----------
+
+def _e(form, start, end, val):
+    return {"form": form, "start": start, "end": end, "val": val, "filed": "2026-11-01"}
+
+
+@pytest.mark.regression
+def test_operating_income_and_pretax_income_are_never_combined():
+    """Reviewer's case: 10-K tags OperatingIncomeLoss, the 10-Qs only pretax income. Combining gave
+    100 + 40 - 70 = 70, a blend of two concepts; it must be None (Missing Data = FAIL)."""
+    pretax = ep.OPERATING_INCOME_TAGS[1]
+    f = {"facts": {"us-gaap": {
+        "OperatingIncomeLoss": {"units": {"USD": [_e("10-K", "2025-01-01", "2025-12-31", 100)]}},
+        pretax: {"units": {"USD": [_e("10-Q", "2026-01-01", "2026-09-30", 40),
+                                   _e("10-Q", "2025-01-01", "2025-09-30", 70)]}}}}}
+    assert ep.first_ttm(f, ep.OPERATING_INCOME_TAGS, "2026-09-30") is None
+
+
+@pytest.mark.regression
+def test_prior_year_ttm_comes_from_the_same_tag_as_the_current_one():
+    """Current revenue only under tag 2; tag 1 has a prior-year TTM. Growth must not compare tag 2 now
+    with tag 1 a year ago."""
+    t1, t2 = ep.REVENUE_TAGS[0], ep.REVENUE_TAGS[1]
+    f = {"facts": {"us-gaap": {
+        t1: {"units": {"USD": [_e("10-K", "2024-01-01", "2024-12-31", 500), _e("10-Q", "2025-01-01", "2025-09-30", 400),
+                               _e("10-Q", "2024-01-01", "2024-09-30", 380)]}},
+        t2: {"units": {"USD": [_e("10-K", "2025-01-01", "2025-12-31", 1000), _e("10-Q", "2026-01-01", "2026-09-30", 900),
+                               _e("10-Q", "2025-01-01", "2025-09-30", 800)]}},
+        "NetIncomeLoss": {"units": {"USD": [_e("10-Q", "2026-01-01", "2026-09-30", 1)]}}}}}
+    v = ep.values_from_companyfacts(f, "2026-09-30")
+    assert v["revenue"] == 1100                       # tag 2: 1000 + 900 - 800
+    assert v["prev_revenue"] is None                  # base code: 520 from tag 1
+
+
+@pytest.mark.regression
+def test_companyfacts_is_retried_after_a_429_and_failures_are_counted(monkeypatch, requests_mock):
+    monkeypatch.setattr(ep.time, "sleep", lambda s: None)
+    url = ep.EdgarProvider.COMPANYFACTS_URL.format(cik=7)
+    requests_mock.get(url, [{"status_code": 429}, {"json": {"facts": {}}, "status_code": 200}])
+    prov = ep.EdgarProvider()
+    assert prov._fetch_companyfacts(7) == {"facts": {}} and prov.companyfacts_failures == 0
+    requests_mock.get(url, status_code=503)
+    assert prov._fetch_companyfacts(7) == {} and prov.companyfacts_failures == 1
+    requests_mock.get(url, status_code=404)
+    assert prov._fetch_companyfacts(7) == {} and prov.companyfacts_failures == 1   # no data is not a failure
+
+
+@pytest.mark.regression
+def test_a_frames_company_without_net_income_or_equity_is_built_from_its_filings(monkeypatch):
+    frames = {"interest_expense": {723125: 5}}                  # in the latest frame for interest only
+    _, out = _batch(monkeypatch, ["MU"], {"MU": 723125}, {723125: "2026-09-03"}, frames, {723125: facts("MU")})
+    assert out["MU"].eps == pytest.approx(84_969_000_000 / 1_131_000_000)   # base code: dropped
+
+
+@pytest.mark.unit
+def test_a_run_that_builds_too_few_companies_raises(monkeypatch):
+    pairs = {f"T{i}": i for i in range(1, 11)}
+    with pytest.raises(ProviderError):
+        _batch(monkeypatch, list(pairs), pairs, {}, {}, {})     # all companyfacts empty: 0 of 10 built

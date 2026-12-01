@@ -157,6 +157,9 @@ test('a failed, timed-out or aborted pipeline run notifies the alerts topic', ()
   expect(props.AlarmActions).toEqual([{ Ref: alertsTopicId() }]);
   const metrics = props.Metrics.filter((m: any) => m.MetricStat).map((m: any) => m.MetricStat.Metric.MetricName).sort();
   expect(metrics).toEqual(['ExecutionsAborted', 'ExecutionsFailed', 'ExecutionsTimedOut']);
+  // Each metric is published only when it occurs: the sum must FILL the absent ones or it has no datapoint.
+  const expr = props.Metrics.find((m: any) => m.Expression).Expression;
+  expect(expr).toBe('FILL(failed, 0) + FILL(timedOut, 0) + FILL(aborted, 0)');
   for (const m of props.Metrics.filter((x: any) => x.MetricStat)) {
     expect(m.MetricStat.Metric.Namespace).toBe('AWS/States');
     expect(m.MetricStat.Metric.Dimensions[0].Name).toBe('StateMachineArn');

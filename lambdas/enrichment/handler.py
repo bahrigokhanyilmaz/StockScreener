@@ -54,8 +54,7 @@ from analyst import parse_grades, parse_price_targets
 from valuation import (eps_ntm as compute_eps_ntm, est_lt_growth_cagr, est_lt_revenue_growth,
                        forward_peg, recompute_valuation, split_rows, thin_fields)
 from market_time import new_york_date
-from freshness import (EDGAR_MAX_AGE_DAYS, PRICE_MAX_AGE_DAYS, age_days,
-                       parse_day)
+from freshness import PRICE_MAX_AGE_DAYS, age_days
 
 # AWS
 ssm_client = boto3.client("ssm")
@@ -349,7 +348,7 @@ def local_prefilter(stocks: list, prices: dict) -> tuple[list, list, dict, dict,
         # EDGAR FCF (APP, HRMY, TKO on 2026-12-01) and is passed on so FMP decides; a negative or
         # zero EDGAR FCF, or P/FCF >= 20, still stops it.
         fcf_ps = stock.get("fcf_per_share")
-        pfcf_passes = (pfcf is not None and 0 < pfcf < 20) or fcf_ps is None
+        pfcf_passes = (pfcf is not None and 0 < pfcf < 20) or (pfcf is None and fcf_ps is None)
 
         # Valuation gate: must pass at least one of P/E or PEG
         # PEG < 1.0 exempts from P/E check (growth justifies the multiple)

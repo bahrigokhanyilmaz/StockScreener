@@ -562,7 +562,9 @@ export class StockScreenerStack extends cdk.Stack {
       alarmName: 'stock-screener-pipeline-failed',
       alarmDescription: 'A stock-screener-pipeline execution failed, timed out or was aborted',
       metric: new cloudwatch.MathExpression({
-        expression: 'failed + timedOut + aborted',
+        // FILL: Step Functions publishes these only when they occur; without it the sum has no
+        // datapoint when one of them is absent and the alarm would never fire.
+        expression: 'FILL(failed, 0) + FILL(timedOut, 0) + FILL(aborted, 0)',
         usingMetrics: {
           failed: stateMachine.metricFailed({ period: cdk.Duration.minutes(5), statistic: 'Sum' }),
           timedOut: stateMachine.metricTimedOut({ period: cdk.Duration.minutes(5), statistic: 'Sum' }),
