@@ -179,6 +179,7 @@ def _stock(symbol, de, icr=None):
 
 
 def test_icr_is_recovered_from_companyfacts_only_for_stocks_with_de_above_one(monkeypatch, requests_mock):
+    monkeypatch.setattr(ep, "MIN_SHARES", 1)   # toy share counts; this test is about interest coverage
     monkeypatch.setattr(ep, "_today", lambda: date(2026, 11, 22), raising=False)
     monkeypatch.setattr(ep.time, "sleep", lambda s: None)
     facts = {"facts": {"us-gaap": {
@@ -225,6 +226,7 @@ def _ytd_facts(tag, ytd_now, ytd_prior, annual):
 
 
 def _backfill_fcf(monkeypatch, requests_mock, us_gaap):
+    monkeypatch.setattr(ep, "MIN_SHARES", 1)   # toy share counts (100); these tests are about FCF, not shares
     monkeypatch.setattr(ep, "_today", lambda: date(2026, 11, 22), raising=False)
     monkeypatch.setattr(ep.time, "sleep", lambda s: None)
     us_gaap = dict(us_gaap)

@@ -103,6 +103,9 @@ CAPEX_TAGS = ("PaymentsToAcquirePropertyPlantAndEquipment", "PaymentsToAcquirePr
               "PaymentsForCapitalImprovements")
 INTEREST_EXPENSE_TAGS = ("InterestExpense", "InterestAndDebtExpense", "InterestPaidNet")
 EQUITY_TAGS = ("StockholdersEquity", "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest")
+# A NYSE/Nasdaq-listed company has at least about a million publicly held shares (listing standards);
+# a smaller count is a scaling error in the filing and is treated as missing.
+MIN_SHARES = 1_000_000
 
 
 def _facts_entries(facts: dict, tag: str, unit: str = "USD") -> list:
@@ -233,9 +236,10 @@ def prior_period_end(facts: dict, latest_end: str):
 
 def shares_at(facts: dict, latest_end: str):
     """Shares outstanding at `latest_end`: the balance-sheet count, else the cover-page count filed with
-    that report, else diluted weighted-average shares for the period. None if none is dated there."""
+    that report, else basic (then diluted) weighted-average shares for the period. None if none is
+    dated there. Basic before diluted: an Up-C's diluted count includes the insiders' units (FLOC)."""
     value = instant_at(facts, "CommonStockSharesOutstanding", latest_end, unit="shares")
-    if value:
+    if value and value >= MIN_SHARES:
         return value
     # Cover-page count: dated on or up to 120 days after the period end (the filing date is later).
     cover = facts.get("facts", {}).get("dei", {}).get("EntityCommonStockSharesOutstanding", {}) \
@@ -243,18 +247,20 @@ def shares_at(facts: dict, latest_end: str):
     dated = []
     for u in cover:
         after = _days_between(latest_end, u.get("end"))
-        if u.get("val") and u.get("form") in PERIODIC_FORMS and after is not None and 0 <= after <= 120:
+        if (u.get("val") or 0) >= MIN_SHARES and u.get("form") in PERIODIC_FORMS and after is not None and 0 <= after <= 120:
             dated.append(u)
     if dated:
         return min(dated, key=lambda u: u["end"])["val"]
-    diluted = []
-    for u in _facts_entries(facts, "WeightedAverageNumberOfDilutedSharesOutstanding", "shares"):
-        gap = _days_between(u["end"], latest_end)
-        if gap is not None and abs(gap) <= 7:
-            diluted.append(u)
-    if not diluted:
-        return None
-    return max(diluted, key=lambda u: _days_between(u["start"], u["end"]) or 0)["val"]
+    for tag in ("WeightedAverageNumberOfSharesOutstandingBasic", "WeightedAverageNumberOfDilutedSharesOutstanding"):
+        dated = []
+        for u in _facts_entries(facts, tag, "shares"):
+            gap = _days_between(u["end"], latest_end)
+            if gap is not None and abs(gap) <= 7 and (u.get("val") or 0) >= MIN_SHARES:
+                dated.append(u)
+        if dated:
+            # the shortest period ending at latest_end: the latest quarter's average, not year-to-date
+            return min(dated, key=lambda u: _days_between(u["start"], u["end"]) or 0)["val"]
+    return None
 
 
 def values_from_companyfacts(facts: dict, latest_end: str) -> dict:
@@ -404,13 +410,14 @@ class EdgarProvider(DataProvider):
 
         print(f"  Loaded {len(self._ticker_to_cik)} ticker mappings")
 
-    def _frame_rows(self, xbrl_tag: str, unit: str, frame: str, record_latest: bool = True) -> dict:
+    def _frame_rows(self, xbrl_tag: str, unit: str, frame: str, record_latest: bool = True,
+                    namespace: str = "us-gaap") -> dict:
         """
         One Frames API call: {CIK: (value, period end date)} for every company that reported it.
         Remembers each company's end date in the latest-quarter frame (`_latest_ends`); parallel
         callers pass record_latest=False and call _record_latest_ends in a fixed order instead.
         """
-        url = f"{self.EDGAR_BASE_URL}/us-gaap/{xbrl_tag}/{unit}/{frame}.json"
+        url = f"{self.EDGAR_BASE_URL}/{namespace}/{xbrl_tag}/{unit}/{frame}.json"
         try:
             response = http_requests.get(url, headers=self.HEADERS, timeout=30)
             if response.status_code != 200:
@@ -644,20 +651,30 @@ class EdgarProvider(DataProvider):
         time.sleep(0.1)
         all_data["stockholders_equity"] = equity_data
         print(f"    stockholders_equity (with NCI fallback): {len(equity_data)} companies")
-        # Shares fallback: many companies report diluted weighted average shares
-        # (a duration metric) instead of CommonStockSharesOutstanding (instant).
-        shares_data = all_data.get("shares_outstanding", {})
-        diluted_shares = self._fetch_frame(
-            "WeightedAverageNumberOfDilutedSharesOutstanding", "shares", False, quarter=latest_quarter
-        )
+        # Shares fallback when no CommonStockSharesOutstanding: BASIC weighted-average shares first,
+        # then diluted. Net income here is the parent's share (NetIncomeLoss), and basic shares are the
+        # parent's shares. Diluted shares of an Up-C count the insiders' units as if converted: FLOC
+        # (2026-12-01) basic 44.4M vs diluted 91.4M, so EPS came out $0.63 vs $1.32 public (Google, FMP).
+        # Order: balance-sheet count, the cover-page count (dei, the same source shares_at uses), basic,
+        # then diluted weighted average. A count under MIN_SHARES is a scaling error in the filing (NPK
+        # tags basic weighted shares in thousands: 7,168 vs cover page 7,138,094) and is never used.
+        shares_data = {c: v for c, v in all_data.get("shares_outstanding", {}).items() if v and v >= MIN_SHARES}
+        added = {}
+        cover = self._frame_rows("EntityCommonStockSharesOutstanding", "shares", f"{latest_quarter}I",
+                                 record_latest=False, namespace="dei")
         time.sleep(0.1)
-        added_shares = 0
-        for cik, val in diluted_shares.items():
-            if cik not in shares_data:
-                shares_data[cik] = val
-                added_shares += 1
+        sources = [("dei:EntityCommonStockSharesOutstanding", {c: v for c, (v, _e) in cover.items()})]
+        for tag in ("WeightedAverageNumberOfSharesOutstandingBasic", "WeightedAverageNumberOfDilutedSharesOutstanding"):
+            sources.append((tag, self._fetch_frame(tag, "shares", False, quarter=latest_quarter)))
+            time.sleep(0.1)
+        for tag, fallback in sources:
+            added[tag] = 0
+            for cik, val in fallback.items():
+                if cik not in shares_data and val and val >= MIN_SHARES:
+                    shares_data[cik] = val
+                    added[tag] += 1
         all_data["shares_outstanding"] = shares_data
-        print(f"    shares_outstanding (+ diluted fallback): +{added_shares} = {len(shares_data)} total")
+        print(f"    shares_outstanding (+ basic, then diluted fallback): {added} = {len(shares_data)} total")
 
         return all_data
 

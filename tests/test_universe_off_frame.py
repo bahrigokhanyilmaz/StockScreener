@@ -143,7 +143,7 @@ def test_a_quarter_sec_filed_under_an_earlier_frame_is_built_at_that_quarter(mon
     _, out = _batch(monkeypatch, ["CNM"], {"CNM": 1856525}, {}, {}, {1856525: facts("CNM")})
     cnm = out["CNM"]
     assert cnm.period_end == "2026-08-02"                                  # CNM's latest 10-Q
-    assert cnm.eps == pytest.approx(459_000_000 / 194_519_350)
+    assert cnm.eps == pytest.approx(459_000_000 / 193_359_334)            # latest-quarter average (reported diluted TTM 2.43)
     assert cnm.debt_to_equity is not None and cnm.quick_ratio is not None  # balance sheet at 2026-08-02
 
 
@@ -423,3 +423,59 @@ def test_frames_prior_year_revenue_uses_the_tag_of_the_current_revenue(monkeypat
     prior = prov._build_ttm("prev_revenue", ep.REVENUE_TAGS, shift_years=1, same_tag_as="revenue")
     assert current == {1: 46} and prov._ttm_tag["revenue"][1] == t2
     assert prior == {}                                         # base code: {1: 20} from tag 1
+
+
+# ---------- Up-C share count (FLOC, 2026-12-01) ----------
+
+@pytest.mark.regression
+def test_up_c_eps_divides_parent_net_income_by_public_shares(monkeypatch):
+    """FLOC: net income to the public company TTM $57.3M; basic (Class A) shares 44.4M; diluted 91.4M
+    includes the insiders' units as if converted. Google Finance: EPS $1.32, 44.99M shares; FMP $1.29.
+    Base code used diluted shares: $0.63."""
+    f = facts("FLOC")
+    v = ep.values_from_companyfacts(f, "2026-09-30")
+    assert v["shares_outstanding"] == 44_363_299                       # latest-quarter basic average
+    _, out = _batch(monkeypatch, ["FLOC"], {"FLOC": 2035149}, {}, {}, {2035149: f})
+    assert out["FLOC"].eps == pytest.approx(1.29, abs=0.01)            # base code: 0.63
+
+
+@pytest.mark.regression
+def test_frames_share_fallback_order_and_scaling_errors(monkeypatch, requests_mock):
+    """Order: balance sheet, cover page (dei), basic, diluted; a count under 1M is a filing scaling
+    error and is never used (NPK tags basic weighted shares in thousands: 7,168; cover page 7,138,094)."""
+    monkeypatch.setattr(ep.time, "sleep", lambda s: None)
+    us = "https://data.sec.gov/api/xbrl/frames/us-gaap"
+    rows = {
+        "WeightedAverageNumberOfSharesOutstandingBasic": [
+            {"cik": 9, "val": 44_000_000, "end": "2026-09-30"},       # Up-C: public shares
+            {"cik": 7, "val": 7_168, "end": "2026-10-04"},             # NPK: in thousands
+            {"cik": 6, "val": 30_000_000, "end": "2026-09-30"}],
+        "WeightedAverageNumberOfDilutedSharesOutstanding": [
+            {"cik": 9, "val": 91_000_000, "end": "2026-09-30"},       # Up-C: incl. insiders' units
+            {"cik": 8, "val": 50_000_000, "end": "2026-09-30"}]}
+    cover = [{"cik": 7, "val": 7_138_094, "end": "2026-11-13"}, {"cik": 6, "val": 31_000_000, "end": "2026-11-01"}]
+
+    def respond(request, context):
+        m = re.match(rf"{us}/(\w+)/\w+/(CY\w+)\.json", request.url)
+        tag, frame = m.group(1), m.group(2)
+        if frame == "CY2026Q3" and tag in rows:
+            return {"data": rows[tag]}
+        if tag == "NetIncomeLoss" and frame == "CY2026Q3":
+            return {"data": [{"cik": c, "val": 1, "end": "2026-09-30"} for c in range(4000)]}
+        context.status_code = 404
+        return {}
+    requests_mock.get(re.compile(rf"{us}/.*"), json=respond)
+    requests_mock.get("https://data.sec.gov/api/xbrl/frames/dei/EntityCommonStockSharesOutstanding/shares/CY2026Q3I.json",
+                      json={"data": cover})
+    shares = ep.EdgarProvider()._fetch_all_frames()["shares_outstanding"]
+    assert shares[9] == 44_000_000          # basic before diluted (base code: 91M)
+    assert shares[8] == 50_000_000          # diluted only when nothing else
+    assert shares[7] == 7_138_094           # cover page; the 7,168 is never used (round-5 first cut: 7,168)
+    assert shares[6] == 31_000_000          # cover page before the weighted averages
+
+
+@pytest.mark.unit
+def test_a_share_count_under_one_million_is_treated_as_missing():
+    f = {"facts": {"us-gaap": {"WeightedAverageNumberOfSharesOutstandingBasic": {"units": {"shares": [
+        {"form": "10-Q", "start": "2026-07-06", "end": "2026-10-04", "val": 7_168, "filed": "2026-11-13"}]}}}}}
+    assert ep.shares_at(f, "2026-10-04") is None
