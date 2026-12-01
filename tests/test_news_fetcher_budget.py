@@ -427,3 +427,18 @@ def test_no_release_is_fetched_for_an_event_extracted_twice(env):
 def test_release_fetch_failures_leave_the_stock_without_a_release(env):
     out = fh.load_release_inputs(None, {"HLIO": {"event_date": "2026-11-05"}}, {}, get=lambda url: None)
     assert out == {}
+
+
+@pytest.mark.regression
+def test_a_signal_stored_with_numbers_as_strings_does_not_stop_step5(env):
+    """2026-12-01 17:00 ET run: 10 LATEST guidance signals held extraction_count "1" (a repair script
+    serialized Decimals as strings); load_release_inputs compared it with 2 and Step 5 failed."""
+    env.table.put_item(Item={"PK": "STOCK#EEFT", "SK": "LATEST", "symbol": "EEFT", "guidance_signal": {
+        "event_key": "EEFT:2026-11-05", "event_date": "2026-11-05", "extraction_count": "1",
+        "input_chars": "6718", "confidence": "0.75"}})
+    prior = fh.load_latest_signals(env.table, ["EEFT"])["EEFT"]["prior_guidance"]
+    assert prior["extraction_count"] == 1 and prior["input_chars"] == 6718
+    calls = []
+    fh.load_release_inputs(None, {"EEFT": {"event_date": "2026-11-05"}}, {"EEFT": {"prior_guidance": prior}},
+                           get=lambda url: calls.append(url))
+    assert calls == [fh.sec_release.TICKERS_URL]            # extracted once: the release is still fetched

@@ -214,6 +214,25 @@ def _decimal_number(value):
     return int(value) if value == int(value) else float(value)
 
 
+GUIDANCE_NUMBERS = ("extraction_count", "input_chars", "confidence")
+
+
+def _guidance_numbers(signal: dict) -> dict:
+    """Numeric guidance fields as numbers. A signal written with numbers as strings (a one-off repair
+    script, 2026-12-01: extraction_count "1") stopped Step 5; such a value is converted, and one that
+    is not a number is dropped (treated as absent)."""
+    out = dict(signal)
+    for name in GUIDANCE_NUMBERS:
+        value = out.get(name)
+        if isinstance(value, str):
+            try:
+                number = float(value)
+                out[name] = int(number) if number == int(number) and name != "confidence" else number
+            except ValueError:
+                out.pop(name)
+    return out
+
+
 def load_latest_signals(table, symbols: list[str]) -> dict[str, dict]:
     """
     Read-only: per symbol, the stored news_price_divergence (advisory flag from
@@ -239,7 +258,8 @@ def load_latest_signals(table, symbols: list[str]) -> dict[str, dict]:
             # Decimal -> float so the value survives the JSON pipeline output
             "news_price_divergence": json.loads(json.dumps(divergence, default=float)) if divergence else None,
             "prior_event_date": (prior_guidance or {}).get("event_date"),
-            "prior_guidance": json.loads(json.dumps(prior_guidance, default=_decimal_number)) if prior_guidance else None,
+            "prior_guidance": _guidance_numbers(json.loads(json.dumps(prior_guidance, default=_decimal_number)))
+                              if prior_guidance else None,
         }
     return signals
 
