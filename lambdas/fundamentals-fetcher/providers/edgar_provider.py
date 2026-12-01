@@ -814,6 +814,7 @@ class EdgarProvider(DataProvider):
     COMPANYFACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json"
 
     COMPANYFACTS_ATTEMPTS = 3        # a 429, 5xx or network error is retried (1 s, then 2 s back-off)
+    MAX_COMPANYFACTS_FAILURES = 50   # 0 on 2026-12-01 over ~4,500 requests
 
     def _fetch_companyfacts(self, cik: int) -> dict:
         """
@@ -843,6 +844,11 @@ class EdgarProvider(DataProvider):
                 time.sleep(2 ** attempt)
         with self._rate_lock:
             self.companyfacts_failures += 1
+            failures = self.companyfacts_failures
+        if failures > self.MAX_COMPANYFACTS_FAILURES:
+            # Many failures after retries means SEC is down or blocking us: stop now (each failure costs
+            # up to ~48 s), so the run fails and alarms well inside the 900 s Lambda timeout.
+            raise ProviderError(f"companyfacts failed {failures} times after retries: SEC unavailable")
         return {}
 
     def _build_from_companyfacts(self, pairs: list) -> list:
@@ -852,7 +858,8 @@ class EdgarProvider(DataProvider):
         a quarter SEC filed under an earlier calendar frame, or a 20-F/40-F is used as it is.
         `period_end` is that date; _apply_period_end then drops it if it is too old.
         """
-        self.off_frame_stats = {"needed": len(pairs), "built": 0, "no_facts": 0, "no_period": 0, "no_core_values": 0}
+        self.off_frame_stats = {"needed": len(pairs), "built": 0, "no_facts": 0, "no_period": 0,
+                                "no_core_values": 0, "error": 0}
         if not pairs:
             return []
         print(f"  Off-frame build: {len(pairs)} companies from their own filings (companyfacts)...")
@@ -874,8 +881,15 @@ class EdgarProvider(DataProvider):
 
         built = []
         with ThreadPoolExecutor(max_workers=8) as pool:
-            for future in as_completed([pool.submit(build, pair) for pair in pairs]):
-                outcome, stock = future.result()       # an exception here is a bug: let the run fail
+            futures = {pool.submit(build, pair): pair for pair in pairs}
+            for future in as_completed(futures):
+                try:
+                    outcome, stock = future.result()
+                except ProviderError:
+                    raise                                  # SEC outage (circuit breaker): fail the run
+                except Exception as e:                     # one odd filing: counted; the floor catches a systemic bug
+                    print(f"    off-frame build error {futures[future][0]} (CIK {futures[future][1]}): {type(e).__name__}: {e}")
+                    outcome, stock = "error", None
                 with lock:
                     self.off_frame_stats[outcome] += 1
                 if stock is not None:
@@ -1004,7 +1018,9 @@ class EdgarProvider(DataProvider):
         return stock
 
     # A run that builds fewer than this share of its universe failed somewhere (SEC errors, a parsing
-    # change); it raises instead of passing a partial market on. 4,392 of 4,663 (94%) on 2026-12-01.
+    # change); it raises instead of passing a partial market on. 4,397 of 4,663 (94%) on 2026-12-01.
+    # Counted before the 180-day drop (those drops are legitimate). It also applies to a `universe`
+    # override passed to the handler; the single-stock get_fundamentals has no floor.
     MIN_BUILT_SHARE = 0.85
 
     def run_stats(self) -> dict:
@@ -1165,8 +1181,12 @@ class EdgarProvider(DataProvider):
                     stock = futures[future][0]
                     if getattr(stock, 'fcf_per_share', None) is not None:
                         backfilled += 1
-                except Exception:
-                    pass
+                except ProviderError:
+                    raise                                  # SEC outage (circuit breaker): fail the run
+                except Exception as e:                     # one odd filing: counted, the stock keeps its frame values
+                    print(f"    backfill error {futures[future][0].symbol}: {type(e).__name__}: {e}")
+                    with stats_lock:
+                        self.backfill_stats["error"] = self.backfill_stats.get("error", 0) + 1
 
         print(f"  Backfill complete: {backfilled}/{len(needs_backfill)} stocks got FCF data; "
               f"recovered from companyfacts: {self.backfill_stats}")

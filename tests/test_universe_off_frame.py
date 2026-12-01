@@ -358,3 +358,68 @@ def test_a_run_that_builds_too_few_companies_raises(monkeypatch):
     pairs = {f"T{i}": i for i in range(1, 11)}
     with pytest.raises(ProviderError):
         _batch(monkeypatch, list(pairs), pairs, {}, {}, {})     # all companyfacts empty: 0 of 10 built
+
+
+@pytest.mark.regression
+def test_one_malformed_filing_is_counted_not_fatal(monkeypatch):
+    pairs = {f"T{i}": i for i in range(1, 11)}
+    good = facts("MU")
+    def fetch(cik):
+        return {"facts": None} if cik == 3 else good           # CIK 3: malformed JSON shape
+    prov = ep.EdgarProvider()
+    prov._ticker_to_cik = dict(pairs)
+    prov._cik_to_company = {c: t for t, c in pairs.items()}
+    monkeypatch.setattr(prov, "_load_ticker_mapping", lambda: None)
+    monkeypatch.setattr(prov, "_fetch_all_frames", lambda: {})
+    monkeypatch.setattr(prov, "_fetch_companyfacts", fetch)
+    built = prov.get_fundamentals_batch(list(pairs))
+    assert len(built) == 9 and prov.off_frame_stats["error"] == 1
+
+
+@pytest.mark.regression
+def test_an_sec_outage_stops_the_run_early(monkeypatch, requests_mock):
+    monkeypatch.setattr(ep.time, "sleep", lambda s: None)
+    requests_mock.get(re.compile(r"https://data.sec.gov/api/xbrl/companyfacts/.*"), status_code=503)
+    prov = ep.EdgarProvider()
+    with pytest.raises(ProviderError):
+        for cik in range(ep.EdgarProvider.MAX_COMPANYFACTS_FAILURES + 1):
+            prov._fetch_companyfacts(cik)
+    assert prov.companyfacts_failures == ep.EdgarProvider.MAX_COMPANYFACTS_FAILURES + 1
+
+
+# ---------- frames path: prior-year TTM uses the same tag ----------
+
+QE = {1: "03-31", 2: "06-30", 3: "09-30", 4: "12-31"}
+QS = {1: "01-01", 2: "04-01", 3: "07-01", 4: "10-01"}
+
+
+def _q(cik, y, q, val):
+    return {"cik": cik, "start": f"{y}-{QS[q]}", "end": f"{y}-{QE[q]}", "val": val}
+
+
+@pytest.mark.regression
+def test_frames_prior_year_revenue_uses_the_tag_of_the_current_revenue(monkeypatch, requests_mock):
+    """CIK 1: current revenue only under tag 2 (4 quarters to 2026Q3); prior year only under tag 1.
+    Growth must not compare tag 2 now with tag 1 a year ago: prev_revenue is None."""
+    t1, t2 = ep.REVENUE_TAGS[0], ep.REVENUE_TAGS[1]
+    db = {t2: {"CY2025Q4": [_q(1, 2025, 4, 10)], "CY2026Q1": [_q(1, 2026, 1, 11)],
+               "CY2026Q2": [_q(1, 2026, 2, 12)], "CY2026Q3": [_q(1, 2026, 3, 13)]},
+          t1: {"CY2024Q4": [_q(1, 2024, 4, 5)], "CY2025Q1": [_q(1, 2025, 1, 5)],
+               "CY2025Q2": [_q(1, 2025, 2, 5)], "CY2025Q3": [_q(1, 2025, 3, 5)]}}
+    base = "https://data.sec.gov/api/xbrl/frames/us-gaap"
+
+    def respond(request, context):
+        m = re.match(rf"{base}/(\w+)/USD/(CY\w+)\.json", request.url)
+        rows = db.get(m.group(1), {}).get(m.group(2)) if m else None
+        if rows is None:
+            context.status_code = 404
+            return {}
+        return {"data": rows}
+    requests_mock.get(re.compile(rf"{base}/.*"), json=respond)
+    prov = ep.EdgarProvider()
+    prov._latest_quarter, prov._lq_year, prov._lq_q = "CY2026Q3", 2026, 3
+    prov._latest_ends, prov._ttm_tag, prov.ttm_stats = {1: "2026-09-30"}, {}, {}
+    current = prov._build_ttm("revenue", ep.REVENUE_TAGS)
+    prior = prov._build_ttm("prev_revenue", ep.REVENUE_TAGS, shift_years=1, same_tag_as="revenue")
+    assert current == {1: 46} and prov._ttm_tag["revenue"][1] == t2
+    assert prior == {}                                         # base code: {1: 20} from tag 1
