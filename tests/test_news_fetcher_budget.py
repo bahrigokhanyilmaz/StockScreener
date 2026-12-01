@@ -67,6 +67,7 @@ def env(dynamodb_table, monkeypatch):
     monkeypatch.setattr(fh, "new_york_date", lambda now=None: "2026-11-09")
     monkeypatch.setattr(fh, "_now_utc", lambda: FROZEN_NOW)
     monkeypatch.delenv("RAW_DATA_BUCKET", raising=False)
+    monkeypatch.setattr(fh, "_sec_get", lambda url: None)        # no SEC network calls in tests
     return types.SimpleNamespace(clock=clock, table=dynamodb_table, monkeypatch=monkeypatch)
 
 
@@ -371,3 +372,58 @@ def test_stale_fmp_articles_do_not_count_as_coverage_for_the_tickertick_call(env
     stock = _run(env, [_stock("ACME")])["stocks_with_news"][0]
     assert len(urls) == 1
     assert [a["title"] for a in stock["articles"]] == ["Acme Corp fresh tt"]
+
+
+# ---------- SEC earnings release + pre-release consensus (2026-12-01) ----------
+SEC_DIR = os.path.join(os.path.dirname(__file__), "fixtures", "sec")
+
+
+def _sec_files():
+    import sec_release as sr
+    read = lambda name: open(os.path.join(SEC_DIR, name), encoding="utf-8").read()
+    return {
+        sr.TICKERS_URL: json.dumps({"0": {"cik_str": 1024795, "ticker": "HLIO", "title": HLIO_NAME}}),
+        sr.SUBMISSIONS_URL.format(cik=1024795): read("hlio_submissions.json"),
+        sr.INDEX_URL.format(cik=1024795, acc_nodash="000119312526450071", acc="0001193125-26-450071"):
+            read("hlio_8k_2026-11-05_index.htm"),
+        "https://www.sec.gov/Archives/edgar/data/1024795/000119312526450071/hlio-ex99_1.htm":
+            read("hlio_8k_2026-11-05_ex99_1.htm"),
+    }
+
+
+def _put_snapshot(table, day, eps):
+    from decimal import Decimal
+    table.put_item(Item={"PK": "STOCK#HLIO", "SK": f"SCORE#{day}", "estimates": {
+        "eps_fy1": Decimal(str(eps)), "eps_fy1_period_end": "2027-01-03", "revenue_fy1": Decimal("910000000"),
+        "eps_fy1_analysts": Decimal("4")}})
+
+
+@pytest.mark.regression
+def test_hlio_event_gets_its_sec_release_and_the_consensus_recorded_before_it(env):
+    _put_snapshot(env.table, "2026-11-03", 3.10)
+    _put_snapshot(env.table, "2026-11-04", 3.20)
+    _put_snapshot(env.table, "2026-11-05", 3.05)            # event day: may already reflect the release
+    files = _sec_files()
+    env.monkeypatch.setattr(fh, "_sec_get", files.get)
+    env.monkeypatch.setenv("DATA_TABLE_NAME", env.table.name)
+    _fmp(env, {"HLIO": _fixture("hlio_fmp_step5.json")})
+    _install_http(env, _fixture("hlio_tickertick_n100.json"))
+    stock = _run(env, [_stock("HLIO", HLIO_NAME)])["stocks_with_news"][0]
+    release = stock["earnings_release"]
+    assert release["accession"] == "0001193125-26-450071" and "$895 to $902 million" in release["text"]
+    assert stock["consensus_before"]["as_of"] == "2026-11-04" and stock["consensus_before"]["eps_fy1"] == 3.2
+
+
+@pytest.mark.unit
+def test_no_release_is_fetched_for_an_event_extracted_twice(env):
+    calls = []
+    signals = {"HLIO": {"prior_guidance": {"event_key": "HLIO:2026-11-05", "extraction_count": 2}}}
+    out = fh.load_release_inputs(None, {"HLIO": {"event_date": "2026-11-05"}}, signals,
+                                 get=lambda url: calls.append(url))
+    assert out == {} and calls == []
+
+
+@pytest.mark.unit
+def test_release_fetch_failures_leave_the_stock_without_a_release(env):
+    out = fh.load_release_inputs(None, {"HLIO": {"event_date": "2026-11-05"}}, {}, get=lambda url: None)
+    assert out == {}

@@ -113,34 +113,29 @@ def test_a_missing_index_for_the_new_quarter_is_skipped_but_any_other_failure_ra
 
 # ---------- companies built from their own filings ----------
 
-def _batch(monkeypatch, symbols, ticker_map, latest_ends, frames, facts_by_cik):
+def _batch(monkeypatch, symbols, ticker_map, facts_by_cik):
     prov = ep.EdgarProvider()
     prov._ticker_to_cik = dict(ticker_map)
     prov._cik_to_company = {c: t for t, c in ticker_map.items()}
     monkeypatch.setattr(prov, "_load_ticker_mapping", lambda: None)
-
-    def fetch_all():
-        prov._latest_ends = dict(latest_ends)
-        return frames
-    monkeypatch.setattr(prov, "_fetch_all_frames", fetch_all)
     monkeypatch.setattr(prov, "_fetch_companyfacts", lambda cik: facts_by_cik.get(cik, {}))
     return prov, {s.symbol: s for s in prov.get_fundamentals_batch(symbols)}
 
 
 @pytest.mark.regression
 def test_a_company_whose_latest_report_is_a_10k_is_built_from_that_10k(monkeypatch):
-    prov, out = _batch(monkeypatch, ["MU"], {"MU": 723125}, {}, {}, {723125: facts("MU")})
+    prov, out = _batch(monkeypatch, ["MU"], {"MU": 723125}, {723125: facts("MU")})
     mu = out["MU"]
     assert mu.period_end == "2026-09-03"                                   # MU's FY2026 10-K
     assert mu.eps == pytest.approx(84_969_000_000 / 1_131_000_000)         # FY2026 net income / shares
-    assert mu.fcf_per_share == pytest.approx((89_675_000_000 - 30_712_000_000) / 1_131_000_000)
+    assert mu.fcf_per_share == pytest.approx((89_675_000_000 - 30_712_000_000) / 1_143_000_000)   # diluted shares
     assert mu.revenue_growth_yoy == pytest.approx(133_188 / 37_378 - 1)
-    assert prov.off_frame_stats["built"] == 1
+    assert prov.build_stats["built"] == 1
 
 
 @pytest.mark.regression
 def test_a_quarter_sec_filed_under_an_earlier_frame_is_built_at_that_quarter(monkeypatch):
-    _, out = _batch(monkeypatch, ["CNM"], {"CNM": 1856525}, {}, {}, {1856525: facts("CNM")})
+    _, out = _batch(monkeypatch, ["CNM"], {"CNM": 1856525}, {1856525: facts("CNM")})
     cnm = out["CNM"]
     assert cnm.period_end == "2026-08-02"                                  # CNM's latest 10-Q
     assert cnm.eps == pytest.approx(459_000_000 / 193_359_334)            # latest-quarter average (reported diluted TTM 2.43)
@@ -149,7 +144,7 @@ def test_a_quarter_sec_filed_under_an_earlier_frame_is_built_at_that_quarter(mon
 
 @pytest.mark.regression
 def test_quarterly_net_income_under_the_available_to_common_tag_is_used(monkeypatch):
-    _, out = _batch(monkeypatch, ["JLL"], {"JLL": 1037976}, {}, {}, {1037976: facts("JLL")})
+    _, out = _batch(monkeypatch, ["JLL"], {"JLL": 1037976}, {1037976: facts("JLL")})
     assert out["JLL"].eps == pytest.approx(1_096_100_000 / 45_678_955)     # base code: None
 
 
@@ -178,19 +173,24 @@ def test_balance_sheet_comes_from_the_latest_period_end_only():
 
 
 @pytest.mark.unit
-def test_a_company_in_the_latest_frame_is_still_built_from_the_frames(monkeypatch):
-    frames = {"net_income": {1: 50}, "stockholders_equity": {1: 500}, "shares_outstanding": {1: 100}}
-    prov, out = _batch(monkeypatch, ["AAA"], {"AAA": 1}, {1: "2026-09-30"}, frames, {})
-    assert out["AAA"].eps == pytest.approx(0.5) and out["AAA"].period_end == "2026-09-30"
-    assert prov.off_frame_stats["needed"] == 0
+def test_every_company_is_read_once_from_its_own_filings(monkeypatch):
+    calls = []
+    prov = ep.EdgarProvider()
+    prov._ticker_to_cik = {"MU": 723125, "CNM": 1856525}
+    monkeypatch.setattr(prov, "_load_ticker_mapping", lambda: None)
+    monkeypatch.setattr(prov, "_fetch_companyfacts", lambda cik: calls.append(cik) or facts(
+        {723125: "MU", 1856525: "CNM"}[cik]))
+    built = prov.get_fundamentals_batch(["MU", "CNM", "MU"])
+    assert sorted(calls) == [723125, 1856525] and [s.symbol for s in built] == ["CNM", "MU"]
+    assert prov.build_stats["needed"] == 2 and prov.build_stats["built"] == 2
 
 
 @pytest.mark.regression
 def test_zero_net_income_is_a_value_not_a_gap(monkeypatch):
-    frames = {"net_income": {1: 0}, "stockholders_equity": {1: 500}, "shares_outstanding": {1: 100},
-              "operating_income": {1: 0}, "revenue": {1: 1000}}
-    _, out = _batch(monkeypatch, ["AAA"], {"AAA": 1}, {1: "2026-09-30"}, frames, {})
-    assert out["AAA"].eps == 0.0 and out["AAA"].operating_margin == 0.0   # base code: None, None
+    monkeypatch.setattr(ep, "MIN_SHARES", 1)
+    stock = ep.EdgarProvider()._assemble("AAA", 1, {"net_income": 0, "stockholders_equity": 500,
+                                                    "shares_outstanding": 100, "operating_income": 0, "revenue": 1000})
+    assert stock.eps == 0.0 and stock.operating_margin == 0.0   # base code: None, None
 
 
 @pytest.mark.unit
@@ -199,7 +199,7 @@ def test_an_off_frame_company_whose_latest_report_is_too_old_is_dropped(monkeypa
         {"start": "2025-01-01", "end": "2025-12-31", "val": 10, "form": "10-K", "filed": "2026-02-20"}]}},
         "StockholdersEquity": {"units": {"USD": [
             {"end": "2025-12-31", "val": 100, "form": "10-K", "filed": "2026-02-20"}]}}}}}
-    prov, out = _batch(monkeypatch, ["OLD"], {"OLD": 5}, {}, {}, {5: old})
+    prov, out = _batch(monkeypatch, ["OLD"], {"OLD": 5}, {5: old})
     assert out == {} and prov.stale_excluded["too_old"] == 1              # 2025-12-31 is 335 days old
 
 
@@ -321,7 +321,7 @@ def test_operating_income_and_pretax_income_are_never_combined():
 def test_prior_year_ttm_comes_from_the_same_tag_as_the_current_one():
     """Current revenue only under tag 2; tag 1 has a prior-year TTM. Growth must not compare tag 2 now
     with tag 1 a year ago."""
-    t1, t2 = ep.REVENUE_SOURCES[0][0], ep.REVENUE_SOURCES[3][0]     # Revenues; contract revenue
+    t1, t2 = ep.REVENUE_SOURCES[0][0], "RevenueFromContractWithCustomerExcludingAssessedTax"     # Revenues; contract revenue
     f = {"facts": {"us-gaap": {
         t1: {"units": {"USD": [_e("10-K", "2024-01-01", "2024-12-31", 500), _e("10-Q", "2025-01-01", "2025-09-30", 400),
                                _e("10-Q", "2024-01-01", "2024-09-30", 380)]}},
@@ -346,18 +346,11 @@ def test_companyfacts_is_retried_after_a_429_and_failures_are_counted(monkeypatc
     assert prov._fetch_companyfacts(7) == {} and prov.companyfacts_failures == 1   # no data is not a failure
 
 
-@pytest.mark.regression
-def test_a_frames_company_without_net_income_or_equity_is_built_from_its_filings(monkeypatch):
-    frames = {"interest_expense": {723125: 5}}                  # in the latest frame for interest only
-    _, out = _batch(monkeypatch, ["MU"], {"MU": 723125}, {723125: "2026-09-03"}, frames, {723125: facts("MU")})
-    assert out["MU"].eps == pytest.approx(84_969_000_000 / 1_131_000_000)   # base code: dropped
-
-
 @pytest.mark.unit
 def test_a_run_that_builds_too_few_companies_raises(monkeypatch):
     pairs = {f"T{i}": i for i in range(1, 11)}
     with pytest.raises(ProviderError):
-        _batch(monkeypatch, list(pairs), pairs, {}, {}, {})     # all companyfacts empty: 0 of 10 built
+        _batch(monkeypatch, list(pairs), pairs, {})     # all companyfacts empty: 0 of 10 built
 
 
 @pytest.mark.regression
@@ -370,10 +363,9 @@ def test_one_malformed_filing_is_counted_not_fatal(monkeypatch):
     prov._ticker_to_cik = dict(pairs)
     prov._cik_to_company = {c: t for t, c in pairs.items()}
     monkeypatch.setattr(prov, "_load_ticker_mapping", lambda: None)
-    monkeypatch.setattr(prov, "_fetch_all_frames", lambda: {})
     monkeypatch.setattr(prov, "_fetch_companyfacts", fetch)
     built = prov.get_fundamentals_batch(list(pairs))
-    assert len(built) == 9 and prov.off_frame_stats["error"] == 1
+    assert len(built) == 9 and prov.build_stats["error"] == 1
 
 
 @pytest.mark.regression
@@ -401,44 +393,6 @@ def test_a_one_percent_failure_rate_does_not_stop_the_run(monkeypatch, requests_
     assert prov.companyfacts_failures == 54 and prov.companyfacts_attempts == 6000
 
 
-# ---------- frames path: prior-year TTM uses the same tag ----------
-
-QE = {1: "03-31", 2: "06-30", 3: "09-30", 4: "12-31"}
-QS = {1: "01-01", 2: "04-01", 3: "07-01", 4: "10-01"}
-
-
-def _q(cik, y, q, val):
-    return {"cik": cik, "start": f"{y}-{QS[q]}", "end": f"{y}-{QE[q]}", "val": val}
-
-
-@pytest.mark.regression
-def test_frames_prior_year_revenue_uses_the_tag_of_the_current_revenue(monkeypatch, requests_mock):
-    """CIK 1: current revenue only under tag 2 (4 quarters to 2026Q3); prior year only under tag 1.
-    Growth must not compare tag 2 now with tag 1 a year ago: prev_revenue is None."""
-    t1, t2 = ep.REVENUE_SOURCES[0][0], ep.REVENUE_SOURCES[3][0]
-    db = {t2: {"CY2025Q4": [_q(1, 2025, 4, 10)], "CY2026Q1": [_q(1, 2026, 1, 11)],
-               "CY2026Q2": [_q(1, 2026, 2, 12)], "CY2026Q3": [_q(1, 2026, 3, 13)]},
-          t1: {"CY2024Q4": [_q(1, 2024, 4, 5)], "CY2025Q1": [_q(1, 2025, 1, 5)],
-               "CY2025Q2": [_q(1, 2025, 2, 5)], "CY2025Q3": [_q(1, 2025, 3, 5)]}}
-    base = "https://data.sec.gov/api/xbrl/frames/us-gaap"
-
-    def respond(request, context):
-        m = re.match(rf"{base}/(\w+)/USD/(CY\w+)\.json", request.url)
-        rows = db.get(m.group(1), {}).get(m.group(2)) if m else None
-        if rows is None:
-            context.status_code = 404
-            return {}
-        return {"data": rows}
-    requests_mock.get(re.compile(rf"{base}/.*"), json=respond)
-    prov = ep.EdgarProvider()
-    prov._latest_quarter, prov._lq_year, prov._lq_q = "CY2026Q3", 2026, 3
-    prov._latest_ends, prov._ttm_tag, prov.ttm_stats = {1: "2026-09-30"}, {}, {}
-    current = prov._build_source_ttm("revenue", ep.REVENUE_SOURCES)
-    prior = prov._build_source_ttm("prev_revenue", ep.REVENUE_SOURCES, shift_years=1, same_source_as="revenue")
-    assert current == {1: 46} and prov._ttm_tag["revenue"][1] == 3
-    assert prior == {}                                         # never Revenues a year ago (20)
-
-
 # ---------- Up-C share count (FLOC, 2026-12-01) ----------
 
 @pytest.mark.regression
@@ -449,43 +403,30 @@ def test_up_c_eps_divides_parent_net_income_by_public_shares(monkeypatch):
     f = facts("FLOC")
     v = ep.values_from_companyfacts(f, "2026-09-30")
     assert v["shares_outstanding"] == 44_363_299                       # latest-quarter basic average
-    _, out = _batch(monkeypatch, ["FLOC"], {"FLOC": 2035149}, {}, {}, {2035149: f})
+    _, out = _batch(monkeypatch, ["FLOC"], {"FLOC": 2035149}, {2035149: f})
     assert out["FLOC"].eps == pytest.approx(1.29, abs=0.01)            # base code: 0.63
 
 
 @pytest.mark.regression
-def test_frames_share_fallback_order_and_scaling_errors(monkeypatch, requests_mock):
+def test_share_fallback_order_and_scaling_errors():
     """Order: balance sheet, cover page (dei), basic, diluted; a count under 1M is a filing scaling
     error and is never used (NPK tags basic weighted shares in thousands: 7,168; cover page 7,138,094)."""
-    monkeypatch.setattr(ep.time, "sleep", lambda s: None)
-    us = "https://data.sec.gov/api/xbrl/frames/us-gaap"
-    rows = {
-        "WeightedAverageNumberOfSharesOutstandingBasic": [
-            {"cik": 9, "val": 44_000_000, "end": "2026-09-30"},       # Up-C: public shares
-            {"cik": 7, "val": 7_168, "end": "2026-10-04"},             # NPK: in thousands
-            {"cik": 6, "val": 30_000_000, "end": "2026-09-30"}],
-        "WeightedAverageNumberOfDilutedSharesOutstanding": [
-            {"cik": 9, "val": 91_000_000, "end": "2026-09-30"},       # Up-C: incl. insiders' units
-            {"cik": 8, "val": 50_000_000, "end": "2026-09-30"}]}
-    cover = [{"cik": 7, "val": 7_138_094, "end": "2026-11-13"}, {"cik": 6, "val": 31_000_000, "end": "2026-11-01"}]
-
-    def respond(request, context):
-        m = re.match(rf"{us}/(\w+)/\w+/(CY\w+)\.json", request.url)
-        tag, frame = m.group(1), m.group(2)
-        if frame == "CY2026Q3" and tag in rows:
-            return {"data": rows[tag]}
-        if tag == "NetIncomeLoss" and frame == "CY2026Q3":
-            return {"data": [{"cik": c, "val": 1, "end": "2026-09-30"} for c in range(4000)]}
-        context.status_code = 404
-        return {}
-    requests_mock.get(re.compile(rf"{us}/.*"), json=respond)
-    requests_mock.get("https://data.sec.gov/api/xbrl/frames/dei/EntityCommonStockSharesOutstanding/shares/CY2026Q3I.json",
-                      json={"data": cover})
-    shares = ep.EdgarProvider()._fetch_all_frames()["shares_outstanding"]
-    assert shares[9] == 44_000_000          # basic before diluted (base code: 91M)
-    assert shares[8] == 50_000_000          # diluted only when nothing else
-    assert shares[7] == 7_138_094           # cover page; the 7,168 is never used (round-5 first cut: 7,168)
-    assert shares[6] == 31_000_000          # cover page before the weighted averages
+    def company(basic=None, diluted=None, cover=None, balance=None):
+        g, dei = {}, {}
+        if basic:
+            g["WeightedAverageNumberOfSharesOutstandingBasic"] = {"units": {"shares": [_e("10-Q", "2026-07-01", "2026-09-30", basic)]}}
+        if diluted:
+            g["WeightedAverageNumberOfDilutedSharesOutstanding"] = {"units": {"shares": [_e("10-Q", "2026-07-01", "2026-09-30", diluted)]}}
+        if balance:
+            g["CommonStockSharesOutstanding"] = {"units": {"shares": [{"end": "2026-09-30", "val": balance, "form": "10-Q", "filed": "2026-11-01"}]}}
+        if cover:
+            dei["EntityCommonStockSharesOutstanding"] = {"units": {"shares": [{"end": "2026-11-01", "val": cover, "form": "10-Q", "filed": "2026-11-05"}]}}
+        return {"facts": {"us-gaap": g, "dei": dei}}
+    assert ep.shares_at(company(basic=44_000_000, diluted=91_000_000), "2026-09-30") == 44_000_000   # Up-C (base: 91M)
+    assert ep.shares_at(company(diluted=50_000_000), "2026-09-30") == 50_000_000      # diluted only when nothing else
+    assert ep.shares_at(company(basic=7_168, cover=7_138_094), "2026-09-30") == 7_138_094   # NPK: never the 7,168
+    assert ep.shares_at(company(basic=30_000_000, cover=31_000_000), "2026-09-30") == 31_000_000   # cover before averages
+    assert ep.shares_at(company(balance=32_000_000, cover=31_000_000), "2026-09-30") == 32_000_000   # balance sheet first
 
 
 @pytest.mark.unit
@@ -553,33 +494,22 @@ def _aptv_revenue():
 def test_a_ttm_that_mixes_a_restated_year_with_an_older_annual_is_none():
     # base code: 20,398 + 9,505 - 9,313 = 20,590M (the old annual added to restated quarters)
     assert ep.ttm_from_companyfacts(_aptv_revenue(), "Revenues", "USD", "2026-09-30") is None
-    assert ep.restated_since_annual(_aptv_revenue(), "2026-09-30") is True
-
-
 @pytest.mark.unit
 def test_an_unrestated_history_is_unaffected():
     f = _aptv_revenue()
     f["facts"]["us-gaap"]["Revenues"]["units"]["USD"] = [u for u in f["facts"]["us-gaap"]["Revenues"]["units"]["USD"]
                                                           if u["filed"] != "2026-11-03" or u["start"] == "2026-01-01"]
     assert ep.ttm_from_companyfacts(f, "Revenues", "USD", "2026-09-30") == (20398 + 9505 - 15245) * 1_000_000
-    assert ep.restated_since_annual(f, "2026-09-30") is False
-
-
 @pytest.mark.regression
-def test_a_frames_built_company_with_a_restatement_is_rebuilt_from_its_filings(monkeypatch, requests_mock):
-    monkeypatch.setattr(ep.time, "sleep", lambda s: None)
+def test_a_company_with_a_restatement_gets_no_mixed_revenue(monkeypatch):
     f = _aptv_revenue()
+    f["facts"]["us-gaap"]["StockholdersEquity"] = {"units": {"USD": [
+        {"end": "2026-09-30", "val": 10_000_000_000, "form": "10-Q", "filed": "2026-11-03"}]}}
     f["facts"]["us-gaap"]["CommonStockSharesOutstanding"] = {"units": {"shares": [
         {"end": "2026-09-30", "val": 203_657_038, "form": "10-Q", "filed": "2026-11-03"}]}}
-    requests_mock.get(re.compile(r"https://data.sec.gov/api/xbrl/companyfacts/.*"), json=f)
-    prov = ep.EdgarProvider()
-    prov._ticker_to_cik = {"APTV": 1521332}
-    prov._latest_ends = {1521332: "2026-09-30"}
-    from providers.base import StockFundamentals
-    stock = StockFundamentals(symbol="APTV", revenue_per_share=101.1, eps=5.0, period_end="2026-09-30")
-    prov._backfill_missing_from_companyfacts([stock])
-    assert stock.revenue_per_share is None                 # base code: kept the mixed frame value
-    assert prov.backfill_stats["restated_rebuilt"] == 1 and stock.period_end == "2026-09-30"
+    _, out = _batch(monkeypatch, ["APTV"], {"APTV": 1521332}, {1521332: f})
+    assert out["APTV"].revenue_per_share is None             # base code: 20,590M / shares (mixed bases)
+    assert out["APTV"].period_end == "2026-09-30"
 
 
 @pytest.mark.unit
@@ -589,4 +519,150 @@ def test_a_small_reclassification_keeps_the_ttm():
             ("2025-01-01", "2025-12-31", "2026-02-20", "10-K", 110), ("2026-01-01", "2026-09-30", "2026-11-05", "10-Q", 85)]
     f = {"facts": {"us-gaap": {"Revenues": {"units": {"USD": [
         {"start": a, "end": b, "filed": c, "form": d, "val": v * 1_000_000} for a, b, c, d, v in rows]}}}}}
-    assert ep.ttm_from_companyfacts(f, "Revenues", "USD", "2026-09-30") == (110 + 85 - 81) * 1_000_000
+    # the prior nine months as known when the annual was filed (82), so Q4 2025 = 110 - 82 on one basis
+    assert ep.ttm_from_companyfacts(f, "Revenues", "USD", "2026-09-30") == (110 + 85 - 82) * 1_000_000
+
+
+
+# ---------- whole-company per-share figures on all shares (FLOC, 2026-12-01) ----------
+
+@pytest.mark.regression
+def test_whole_company_per_share_figures_use_all_share_classes(monkeypatch):
+    """FLOC: revenue $901M is the whole company's; listed shares 44.4M, diluted (all classes) 91.4M.
+    Base code: revenue per share 20.31 (listed shares only), so P/S looked half of FMP's 2.25."""
+    _, out = _batch(monkeypatch, ["FLOC"], {"FLOC": 2035149}, {2035149: facts("FLOC")})
+    floc = out["FLOC"]
+    assert floc.revenue_per_share == pytest.approx(901_000_000 / 91_410_610, rel=0.01)
+    assert floc.eps == pytest.approx(1.29, abs=0.01)                    # EPS stays on listed shares
+
+
+@pytest.mark.unit
+def test_economic_shares_is_the_larger_count():
+    assert ep.economic_shares(44_363_299, 91_410_610) == 91_410_610
+    assert ep.economic_shares(1_131_000_000, 1_143_000_000) == 1_143_000_000
+    assert ep.economic_shares(30_000_000, None) == 30_000_000
+    assert ep.economic_shares(None, 5_000) is None                       # under MIN_SHARES
+
+
+@pytest.mark.regression
+def test_p_fcf_and_p_s_are_market_cap_over_whole_company_totals():
+    """FLOC (FMP 2026-12-01): price 21.765, market cap $2.026B (93.1M shares), FMP P/FCF 8.53, P/S 2.25;
+    FMP FCF per share 5.35 divides by listed shares. Base code: price / 5.35 = 4.07."""
+    sys.path.insert(0, os.path.join(LAMBDAS_DIR, "shared"))
+    import valuation as v
+    inputs = {"shares_implied": 93_086_752, "fcf_ttm_fmp": round(2_026_033_157 / 8.530414501467325),
+              "revenue_ttm_fmp": round(2_026_033_157 / 2.2480905490754797), "fcf_per_share_fmp": 5.3537}
+    out = v.recompute_valuation(inputs, 21.765)
+    assert out["price_to_fcf"] == pytest.approx(8.53, abs=0.01) and out["price_to_sales"] == pytest.approx(2.25, abs=0.01)
+    fallback = v.recompute_valuation({"fcf_per_share_fmp": 5.3537}, 21.765)
+    assert fallback["price_to_fcf"] == pytest.approx(4.07, abs=0.01)    # per-share only when no total
+
+
+@pytest.mark.regression
+def test_enrichment_stores_whole_company_totals_from_fmp_ratios(aws_env):
+    """FMP FLOC 2026-12-01: marketCap 2,026,033,157; P/FCF 8.5304; P/S 2.2481."""
+    s = {"symbol": "FLOC", "eps": 1.38, "price": 21.765}
+    ratios = {"priceToFreeCashFlowRatioTTM": 8.530414501467325, "priceToSalesRatioTTM": 2.2480905490754797,
+              "freeCashFlowPerShareTTM": 5.353682105562077, "revenuePerShareTTM": 20.3146298926056}
+    enrichment.enrich_with_fmp(s, ratios, {}, [], {}, {"price": 21.765, "marketCap": 2_026_033_157}, {},
+                               today="2026-12-01")
+    assert s["fcf_ttm_fmp"] == round(2_026_033_157 / 8.530414501467325)       # $237.5M
+    assert s["revenue_ttm_fmp"] == round(2_026_033_157 / 2.2480905490754797)  # $901.2M
+
+
+# ---------- annual figures listed under another filing; units corrections (recorded 2026-12-01) ----------
+@pytest.mark.regression
+def test_an_annual_listed_only_under_the_proxy_statement_completes_the_ttm():
+    """VRSN: companyfacts lists FY2025 net income ($825.7M) only under the DEF 14A, not the 10-K.
+    Base code: no annual, so no net income TTM and no EPS."""
+    f = facts("VRSN")
+    assert ep.facts_latest_end(f) == "2026-09-30"
+    ttm = ep.ttm_from_companyfacts(f, "NetIncomeLoss", "USD", "2026-09-30")
+    assert ttm == 825_700_000 + 643_600_000 - 619_500_000
+
+
+@pytest.mark.unit
+def test_a_copy_form_never_supplies_a_quarter_or_the_latest_period_or_overrides_a_10k():
+    rows = [_e("10-Q", "2026-01-01", "2026-09-30", 63), _e("10-Q", "2025-01-01", "2025-09-30", 60),
+            _e("10-K", "2025-01-01", "2025-12-31", 100), _e("DEF 14A", "2025-01-01", "2025-12-31", 999),
+            _e("8-K", "2026-01-01", "2026-12-31", 120), _e("8-K", "2026-07-01", "2026-09-30", 5)]
+    f = {"facts": {"us-gaap": {"NetIncomeLoss": {"units": {"USD": rows}}}}}
+    assert ep.facts_latest_end(f) == "2026-09-30"                         # the 8-K year end is not a period end
+    assert ep.ttm_from_companyfacts(f, "NetIncomeLoss", "USD", "2026-09-30") == 103   # the 10-K wins, not 999
+    forms = {(u["start"], u["end"]): u["form"] for u in ep._facts_entries(f, "NetIncomeLoss")}
+    assert ("2026-07-01", "2026-09-30") not in forms or forms[("2026-07-01", "2026-09-30")] != "8-K"
+
+
+@pytest.mark.regression
+def test_a_units_correction_is_not_a_restatement():
+    """BE: 2025 nine-month diluted EPS first filed as -380, corrected to -0.38 in the 2026 10-Q. Base
+    code read that as a restatement and dropped the EPS TTM (reported: 1.64 nine months 2026)."""
+    f = facts("BE")
+    value = ep.ttm_from_companyfacts(f, "EarningsPerShareDiluted", "USD/shares", "2026-09-30")
+    assert value == pytest.approx(-0.37 + 1.64 + 0.38)
+
+
+@pytest.mark.regression
+def test_a_reclassification_keeps_q4_on_the_annuals_basis():
+    """BAC: 2025 nine-month revenue $81.9B as filed, $84.7B restated in the 2026 10-Q (2.5% of the
+    $113.1B year). Base code rejected the TTM (2% guard) and used lease income ($2.3B) as revenue."""
+    f = facts("BAC")
+    value, source = ep.revenue_ttm(f, "2026-09-30")
+    assert ep.REVENUE_SOURCES[source] == ("Revenues",)
+    assert value == 113_097_000_000 + 91_788_000_000 - 81_917_000_000
+
+
+@pytest.mark.regression
+def test_a_restated_total_is_never_replaced_by_a_part():
+    f = _aptv_revenue()
+    f["facts"]["us-gaap"]["LeaseIncome"] = _rev("LeaseIncome", 30, 28, 40)["LeaseIncome"]
+    assert ep.revenue_ttm(f, "2026-09-30") == (None, None)       # base code: lease income 42 as revenue
+
+
+@pytest.mark.regression
+def test_lease_income_alone_never_outranks_a_total():
+    """CPRT: lease income $17.1M vs contract revenue incl. taxes $4,666M (its only total line).
+    Base code: the last-resort rule demoted the total below the lease income, so revenue was $17.1M."""
+    f = {"facts": {"us-gaap": {**_rev("OperatingLeaseLeaseIncome", 13, 12, 16),
+                               **_rev("RevenueFromContractWithCustomerIncludingAssessedTax", 3500, 3400, 4566)}}}
+    value, source = ep.revenue_ttm(f, "2026-09-30")
+    assert value == 4666 and ep.REVENUE_SOURCES[source] == ("RevenueFromContractWithCustomerIncludingAssessedTax",)
+    lessor = {"facts": {"us-gaap": _rev("OperatingLeaseLeaseIncome", 13, 12, 16)}}
+    assert ep.revenue_ttm(lessor, "2026-09-30")[0] == 17                # a pure lessor: lease income is revenue
+
+
+@pytest.mark.unit
+def test_contract_revenue_including_taxes_is_used_only_without_another_total():
+    f = {"facts": {"us-gaap": {**_rev("RevenueFromContractWithCustomerExcludingAssessedTax", 900, 800, 1000),
+                               **_rev("RevenueFromContractWithCustomerIncludingAssessedTax", 990, 880, 1100)}}}
+    assert ep.revenue_ttm(f, "2026-09-30")[0] == 1100                  # excl. taxes: 1000 + 900 - 800
+
+
+@pytest.mark.regression
+def test_a_bank_without_a_noninterest_total_uses_net_interest_income():
+    """FVCB: no NoninterestIncome total; net interest income $71.9M vs contract (fee) revenue $2.2M."""
+    f = {"facts": {"us-gaap": {**_rev("InterestIncomeExpenseNet", 54, 50, 68),
+                               **_rev("RevenueFromContractWithCustomerExcludingAssessedTax", 1.6, 1.4, 2.0)}}}
+    assert ep.revenue_ttm(f, "2026-09-30")[0] == 72
+
+
+@pytest.mark.regression
+def test_a_bdc_revenue_is_its_total_investment_income():
+    """TRIN (2026-09-30): total investment income $275.7M for nine months; base code used net interest
+    income ($3.1M), so its revenue per share was 0.04 vs FMP 3.32."""
+    f = {"facts": {"us-gaap": {**_rev("GrossInvestmentIncomeOperating", 275.7, 240.0, 330.0),
+                               **_rev("InterestIncomeExpenseNet", 3.1, 2.9, 4.1)}}}
+    value, source = ep.revenue_ttm(f, "2026-09-30")
+    assert value == pytest.approx(365.7) and ep.REVENUE_SOURCES[source] == ("GrossInvestmentIncomeOperating",)
+
+
+@pytest.mark.regression
+def test_a_funds_minor_net_interest_line_is_not_its_revenue():
+    """TRIN: net interest income TTM $4.3M vs interest and dividend income ~$318M; its 10-K tags no total
+    investment income. Base code used the $4.3M as revenue; now there is none (Missing Data = FAIL)."""
+    f = {"facts": {"us-gaap": {**_rev("InterestIncomeExpenseNet", 3.1, 3.7, 4.9),
+                               **_rev("InterestAndDividendIncomeOperating", 248.9, 210.0, 279.5)}}}
+    assert ep.revenue_ttm(f, "2026-09-30") == (None, None)
+    bank = {"facts": {"us-gaap": {**_rev("InterestIncomeExpenseNet", 54, 50, 68),
+                                  **_rev("InterestAndDividendIncomeOperating", 91.3, 85, 115)}}}
+    assert ep.revenue_ttm(bank, "2026-09-30")[0] == 72             # FVCB-like lender: 59% spread

@@ -73,7 +73,7 @@ const METRIC_DEFINITIONS: MetricDefinition[] = [
     name: 'Price-to-Free Cash Flow (P/FCF)',
     shortName: 'P/FCF',
     definition: 'How much you pay per dollar of actual cash the business generates after capital expenditures. More reliable than P/E since cash flow is harder to manipulate than earnings.',
-    formula: 'Valuation price / FMP free cash flow per share (TTM). Missing or <= 0 → blank → fails.',
+    formula: 'Market cap / FMP whole-company free cash flow (TTM), at the valuation price; price / FMP FCF per share only when the total is unavailable. Whole-company figures count every share class (a company whose founders hold an unlisted class looks 2x cheaper on per-share figures). Missing or <= 0 → blank → fails.',
     threshold: '< 20 (our filter)',
     increasing: 'Cash generation declining relative to price. Could mean heavy capex investment (good long-term) or deteriorating cash conversion (bad).',
     decreasing: 'Cash generation improving relative to price. The business is throwing off more cash per dollar of stock price — strong buy signal for value investors.',
@@ -84,7 +84,7 @@ const METRIC_DEFINITIONS: MetricDefinition[] = [
     name: 'Price-to-Sales (P/S)',
     shortName: 'P/S',
     definition: 'How much you pay per dollar of revenue. Revenue is harder to manipulate than earnings, so P/S is useful for valuing companies on their top line. Used to power the ▲REV flag (compared to the industry-median P/S). Note: P/S ignores debt (unlike EV/Sales); our Debt/Equity < 1 filter bounds that blind spot.',
-    formula: 'Valuation price / FMP revenue per share (TTM)',
+    formula: 'Market cap / FMP whole-company revenue (TTM), at the valuation price; price / FMP revenue per share as fallback',
     threshold: 'Display only — not a filter. Compared to industry-median P/S for the ▲REV flag.',
     increasing: 'Market paying more per dollar of sales. Richer valuation — the growth may already be priced in.',
     decreasing: 'Market paying less per dollar of sales. Cheaper on the top line; if revenue is accelerating this can signal mispricing (see ▲REV).',
@@ -429,7 +429,7 @@ export default function MetricsGuide({ stock }: Props) {
             <span className="def-name">Earnings Guidance</span>
           </div>
           <p className="def-text">
-            Article-by-article sentiment misses the outlook: a company can beat the quarter while guiding below consensus, and the stock falls. After an earnings event (earnings or results headlines in the last 7 days), Claude reads the best long text available (transcript or full release) plus analyst notes once and reports what the text states: guidance versus prior, guidance versus consensus, margin outlook, demand outlook, pull-forward or one-time items, and analyst actions. Anything the text does not state is "not stated"; the model is not allowed to guess consensus. The verdict is set by the system from those stated fields with a ranked rule, not taken from the model: (1) guidance below consensus, or (2) guidance lowered vs prior when no consensus is stated, makes it negative, even if the quarter beat or the full-year range was raised. Margin down, demand down and pull-forward/one-time items on their own are cautions: shown in the card, never a negative reading, and no penalty. The model's own verdict is stored as model_verdict. On identical text the reading is the same every time (28 of 28 runs on 2026-12-01).
+            Article-by-article sentiment misses the outlook: a company can beat the quarter while guiding below consensus, and the stock falls. After an earnings event (earnings or results headlines in the last 7 days), Claude reads, once, the company's official earnings release filed with the SEC (8-K; fixed text, so every reading of one event starts from the same company document), the analyst consensus this app recorded before the release when it has one, analyst notes and the transcript, and reports what the text states: guidance versus prior, guidance versus consensus, margin outlook, demand outlook, pull-forward or one-time items, and analyst actions. Anything the text does not state is "not stated"; the model is not allowed to guess consensus. The verdict is set by the system from those stated fields with a ranked rule, not taken from the model: (1) guidance below consensus, or (2) guidance lowered vs prior when no consensus is stated, makes it negative, even if the quarter beat or the full-year range was raised. Margin down, demand down and pull-forward/one-time items on their own are cautions: shown in the card, never a negative reading, and no penalty. The model's own verdict is stored as model_verdict. On identical text the reading is the same every time (28 of 28 runs on 2026-12-01).
           </p>
           <div className="def-formula">
             <span className="formula-label">Effect:</span> a negative verdict lowers the Investability Score by up to 15 points (see Guidance Penalty above), fading to zero over 30 days. The Table shows G▼ for a negative reading. At most 12 stocks are read per run and each earnings event is read once (one re-read if the transcript arrives later).

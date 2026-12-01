@@ -88,10 +88,11 @@ ELEMENTS = {
     },
     "fmp_ratios": {
         "as_of": lambda i: i.get("fmp_ratios_as_of"), "max_days": FMP_MAX_AGE_DAYS,
-        "data": ("fcf_per_share_fmp", "revenue_per_share_fmp"),
+        "data": ("fcf_per_share_fmp", "revenue_per_share_fmp", "fcf_ttm_fmp", "revenue_ttm_fmp"),
         # D/E, quick ratio, margin and ICR hold the FMP value when the call worked and the EDGAR
         # value otherwise; with a stale FMP date the source cannot be shown, so they are cleared too.
-        "fields": ("fcf_per_share_fmp", "revenue_per_share_fmp", "price_to_fcf", "price_to_sales",
+        "fields": ("fcf_per_share_fmp", "revenue_per_share_fmp", "fcf_ttm_fmp", "revenue_ttm_fmp",
+                   "price_to_fcf", "price_to_sales",
                    "debt_to_equity", "quick_ratio", "operating_margin", "interest_coverage_ratio"),
         "hard": True,
     },
@@ -157,7 +158,8 @@ CARRY_GROUPS = {
     "fmp_ratios": {
         "max_days": FMP_MAX_AGE_DAYS, "as_of": ("fmp_ratios_as_of",),
         "anchor": ("fcf_per_share_fmp", "revenue_per_share_fmp"),
-        "values": ("fcf_per_share_fmp", "revenue_per_share_fmp", "price_to_fcf", "price_to_sales",
+        "values": ("fcf_per_share_fmp", "revenue_per_share_fmp", "fcf_ttm_fmp", "revenue_ttm_fmp",
+                   "price_to_fcf", "price_to_sales",
                    "pe_ratio_fmp", "debt_to_equity", "quick_ratio", "operating_margin",
                    "interest_coverage_ratio"),
     },

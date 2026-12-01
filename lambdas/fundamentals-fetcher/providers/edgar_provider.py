@@ -3,10 +3,10 @@ SEC EDGAR Data Provider
 ========================
 Free, unlimited, official US government financial data.
 
-Single responsibility: Fetch bulk financial metrics for ALL companies
-via the EDGAR Frames API (~10 requests for the entire US market).
+Single responsibility: fundamentals for every listed company, built from each company's own
+filings (companyfacts API, one request per company).
 
-Does NOT handle price data — that's the enrichment Lambda's job (Twelve Data).
+Does NOT handle price data: that is the enrichment Lambda's job.
 
 EDGAR API docs: https://www.sec.gov/edgar/sec-api-documentation
 """
@@ -14,7 +14,7 @@ EDGAR API docs: https://www.sec.gov/edgar/sec-api-documentation
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import date, datetime, timezone
+from datetime import date
 from typing import Optional
 
 import requests as http_requests
@@ -35,57 +35,14 @@ def _days_between(earlier: str, later: str):
         return None
 
 
-def ttm_ending_at_latest(periods: list, rows: dict, annual, latest_end, shift_years: int = 0):
-    """
-    Trailing-12-month value that ends at the company's latest reported quarter, or None.
-
-    periods: four (year, quarter) pairs, oldest first. rows: {(year, quarter): (value, end)} or
-    None per missing quarter. annual: (value, end) for the fiscal year that holds the Q4 in
-    `periods`. latest_end: the company's end date in the latest-quarter frame (None if unknown).
-    Returns (value, source), source one of direct | derived_q4 | misaligned | missing.
-
-    - All four quarters present: their sum.
-    - Only the Q4 missing (10-K filers do not tag a standalone Q4): Q4 = annual - Q1 - Q2 - Q3.
-    - Any other gap: None. The old fallback (annual + latest Q1 - prior Q1) ended at Q1 and was
-      stored as the current TTM even when the latest quarter was Q2 or Q3.
-    Every accepted TTM has four consecutive quarter ends, the newest within
-    TTM_LATEST_END_TOLERANCE_DAYS of latest_end (shifted back a year for shift_years=1).
-    """
-    lo, hi = EdgarProvider.QUARTER_GAP_DAYS
-    have = {p: rows.get(p) for p in periods}
-    source = "direct"
-    missing = [p for p in periods if have[p] is None]
-    if missing:
-        if len(missing) != 1 or missing[0][1] != 4 or annual is None:
-            return None, "missing"
-        year = missing[0][0]
-        parts = [rows.get((year, q)) for q in (1, 2, 3)]
-        if any(part is None for part in parts):
-            return None, "missing"
-        have[missing[0]] = (annual[0] - sum(part[0] for part in parts), annual[1])
-        source = "derived_q4"
-        chain = [part[1] for part in parts] + [annual[1]]
-    else:
-        chain = [have[p][1] for p in periods]
-    ends = [have[p][1] for p in periods]
-    for sequence in (chain, ends):
-        for first, second in zip(sequence, sequence[1:]):
-            gap = _days_between(first, second)
-            if gap is None or not lo <= gap <= hi:
-                return None, "misaligned"
-    if latest_end:
-        offset = _days_between(ends[-1], latest_end)
-        if offset is None or abs(offset - 365 * shift_years) > EdgarProvider.TTM_LATEST_END_TOLERANCE_DAYS:
-            return None, "misaligned"
-    return sum(have[p][0] for p in periods), source
-
-
 # Tags whose latest 10-Q/10-K period end defines "the company's latest reported quarter" in companyfacts.
 FACTS_PERIOD_TAGS = ("NetIncomeLoss", "NetIncomeLossAvailableToCommonStockholdersBasic", "Revenues",
                      "RevenueFromContractWithCustomerExcludingAssessedTax", "InterestIncomeExpenseNet",
                      "OperatingIncomeLoss", "NetCashProvidedByUsedInOperatingActivities")
-# Annual reports: 10-K (domestic), 10-KT (transition), 20-F / 40-F (foreign private issuers).
-ANNUAL_FORMS = ("10-K", "10-KT", "20-F", "40-F")
+# Annual reports: 10-K (domestic), 10-KT (transition), 20-F / 40-F (foreign private issuers), and the
+# audited annual statements in a registration statement (S-1 / F-1 and amendments): a company that
+# listed this year has its only annual figures there (RNA, 2026-12-01).
+ANNUAL_FORMS = ("10-K", "10-KT", "20-F", "40-F", "S-1", "S-1/A", "F-1", "F-1/A")
 PERIODIC_FORMS = ("10-Q",) + ANNUAL_FORMS
 # Tag lists, in priority order. A company's value comes from ONE tag (the first that gives a value
 # for the period), never from quarters of different tags added together.
@@ -99,16 +56,34 @@ NET_INCOME_TAGS = ("NetIncomeLoss", "NetIncomeLossAvailableToCommonStockholdersB
 # - VRRM: contract revenue $1,004M; its Revenues line is a $114M subset.
 # - Banks file no total line: net interest income + noninterest income (BKU $1,023M + $104M; its
 #   contract-revenue tag is $25M of fees).
-# Contract revenue INCLUDING excise taxes is a last resort only: it overstates revenue for companies
-# that collect such taxes. (All recorded 2026-12-01.)
+# - REITs file rent as lease income, which contract revenue excludes: total = lease income + contract
+#   revenue (CPT: $1,554M + $15M; it files no Revenues line).
+# - A bank that files no total noninterest income: net interest income alone is the closest total
+#   (FVCB: $71.9M vs $2.2M of fee revenue under the contract-revenue tag). Only for a lender, whose
+#   net interest income is a large share of its gross interest income (FVCB 59%; NII_ALONE_MIN_SHARE);
+#   a fund's minor net interest line is not its revenue (TRIN 1%).
+# - Business development companies (lending funds) file total investment income: TRIN nine months
+#   $275.7M vs net interest income $3.1M.
+# (All recorded 2026-12-01.)
 REVENUE_SOURCES = (
     ("Revenues",),
     ("RevenuesNetOfInterestExpense",),
     ("InterestIncomeExpenseNet", "NoninterestIncome"),
+    ("OperatingLeaseLeaseIncome", "RevenueFromContractWithCustomerExcludingAssessedTax"),
+    ("LeaseIncome", "RevenueFromContractWithCustomerExcludingAssessedTax"),
+    ("OperatingLeaseLeaseIncome",),
+    ("LeaseIncome",),
     ("RevenueFromContractWithCustomerExcludingAssessedTax",),
     ("RevenueFromContractWithCustomerIncludingAssessedTax",),
+    ("InterestIncomeExpenseNet",),
+    ("GrossInvestmentIncomeOperating",),
 )
-REVENUE_LAST_RESORT = frozenset({4})      # used only when no other source has a TTM
+# Contract revenue INCLUDING excise taxes repeats Revenues / contract revenue excluding taxes with the
+# taxes added, so it is ignored when either has a value; otherwise it competes like any total (CPRT,
+# WYNN and LOCO file no other total line: CPRT $4,666M vs its $17.1M lease income, recorded 2026-12-01).
+REVENUE_DUPLICATES = {8: frozenset({0, 7})}
+NII_ALONE = 9
+NII_ALONE_MIN_SHARE = 0.25
 # EPS: the company's reported per-share earnings over the last 4 quarters (the standard TTM EPS, as
 # quote services show it). Net income / shares is the fallback; it is wrong after a large change in
 # share count (WAT after its merger: $1.00 vs reported $2.35).
@@ -127,37 +102,79 @@ EQUITY_TAGS = ("StockholdersEquity", "StockholdersEquityIncludingPortionAttribut
 MIN_SHARES = 1_000_000
 
 
+# Filings that repeat a company's audited annual figures. SEC's companyfacts lists a fact under one
+# filing when several report the same value, so an annual can appear only under the proxy statement
+# (VRSN FY2025 net income $825.7M: DEF 14A, not the 10-K; recorded 2026-12-01). Such an entry is used
+# only for a full-year period that no periodic report carries.
+ANNUAL_COPY_FORMS = ("DEF 14A", "DEFA14A", "8-K")
+YEAR_FORMS = ANNUAL_FORMS + ANNUAL_COPY_FORMS
+
+
+def _is_year(u: dict) -> bool:
+    days = _days_between(u.get("start"), u.get("end"))
+    return days is not None and 350 <= days <= 380
+
+
 def _facts_entries(facts: dict, tag: str, unit: str = "USD") -> list:
     """
     Periodic-report duration entries of one tag since 2023, one per (start, end): the latest filing
-    wins. Each entry also carries `first_val`, the value as first filed, so a later restatement
-    (a spin-off or discontinued operation restating prior periods) can be detected.
+    wins. Each entry also carries `first_val` (the value as first filed) and `history` ((filed, value)
+    pairs, oldest first), so a later restatement can be detected and the value known on a given date
+    read (value_as_of). A full year that only an ANNUAL_COPY_FORMS filing carries is included.
     """
     units = facts.get("facts", {}).get("us-gaap", {}).get(tag, {}).get("units", {}).get(unit, [])
-    latest, first = {}, {}
+    latest, first, copies, history = {}, {}, {}, {}
     for u in units:
-        if (u.get("form") in PERIODIC_FORMS and u.get("start") and u.get("end", "") >= "2023-01-01"
-                and u.get("val") is not None):
-            key = (u["start"], u["end"])
+        if not (u.get("start") and u.get("end", "") >= "2023-01-01" and u.get("val") is not None):
+            continue
+        key = (u["start"], u["end"])
+        if u.get("form") in PERIODIC_FORMS:
             if key not in latest or u.get("filed", "") >= latest[key].get("filed", ""):
                 latest[key] = u
             if key not in first or u.get("filed", "") < first[key].get("filed", ""):
                 first[key] = u
-    return [{**u, "first_val": first[key]["val"]} for key, u in latest.items()]
+            history.setdefault(key, []).append((u.get("filed", ""), u["val"]))
+        elif u.get("form") in ANNUAL_COPY_FORMS and _is_year(u):
+            if key not in copies or u.get("filed", "") < copies[key].get("filed", ""):
+                copies[key] = u                  # the earliest copy: closest to the annual report
+    out = [{**u, "first_val": first[key]["val"], "history": sorted(history[key])} for key, u in latest.items()]
+    out += [{**u, "first_val": u["val"], "history": [(u.get("filed", ""), u["val"])]}
+            for key, u in copies.items() if key not in latest]
+    return out
 
 
-# A prior-year figure restated after the annual report was filed means the annual and the
-# year-to-date figures describe different businesses (APTV 2026: Q2 2025 revenue $5,208M as filed,
-# $3,199M restated after a spin-off). The TTM is rejected when the restatement would move it by more
-# than this share of the annual figure; smaller reclassifications are kept (BMRC 2026: one quarter's
-# net interest income restated by $1.0M, under 1% of the year).
-RESTATEMENT_TOLERANCE = 0.02
+# A prior-year year-to-date figure restated after the annual report was filed:
+# - TTM = annual + year-to-date - prior year-to-date AS KNOWN WHEN THE ANNUAL WAS FILED, so the annual
+#   and the subtracted figure are on one basis and only the fiscal Q4 stays on the old basis. Subtracting
+#   the restated figure mixed bases: BAC 2025 nine-month revenue $81.9B as filed, $84.7B restated (2.5%
+#   of the year), recorded 2026-12-01.
+# - A restatement larger than RESTATEMENT_TOLERANCE of the annual figure means the business changed
+#   (spin-off, discontinued operation: APTV 2026 restated by 39% of the year): no TTM until a 10-K on
+#   the new basis (Missing Data = FAIL).
+RESTATEMENT_TOLERANCE = 0.10
+
+
+def value_as_of(entry: dict, filed: str):
+    """The entry's value as last filed on or before `filed` (its first value if none was), ignoring a
+    later units correction (_scale_fix)."""
+    known = [v for f, v in entry.get("history") or [] if f <= filed]
+    value = known[-1] if known else entry.get("first_val", entry.get("val"))
+    return entry.get("val") if _scale_fix(value, entry.get("val")) else value
+
+
+def _scale_fix(first, now) -> bool:
+    """True when `now` is `first` corrected by a factor of 1,000 or 1,000,000 (a units error in the
+    first filing: BE's 2025 nine-month diluted EPS filed as -380, corrected to -0.38)."""
+    if not first or not now:
+        return False
+    ratio = abs(first / now)
+    return any(abs(ratio / k - 1) < 0.01 for k in (1e3, 1e6, 1e-3, 1e-6))
 
 
 def restated_after(entry: dict, annual: dict) -> bool:
     """True when `entry` was restated in a filing made after `annual` was filed, by more than
-    RESTATEMENT_TOLERANCE of the annual value."""
-    first, now, year = entry.get("first_val"), entry.get("val"), annual.get("val")
+    RESTATEMENT_TOLERANCE of the annual value. A units correction (_scale_fix) is not a restatement."""
+    first, now, year = value_as_of(entry, annual.get("filed", "")), entry.get("val"), annual.get("val")
     if first is None or now is None or not year:
         return False
     material = abs(now - first) / abs(year) > RESTATEMENT_TOLERANCE
@@ -166,7 +183,7 @@ def restated_after(entry: dict, annual: dict) -> bool:
 
 def facts_latest_end(facts: dict):
     """Newest period end the company reported in a periodic report (income and cash-flow tags), or None."""
-    ends = [u["end"] for tag in FACTS_PERIOD_TAGS for u in _facts_entries(facts, tag)]
+    ends = [u["end"] for tag in FACTS_PERIOD_TAGS for u in _facts_entries(facts, tag) if u["form"] in PERIODIC_FORMS]
     return max(ends) if ends else None
 
 
@@ -201,25 +218,26 @@ def ttm_detail(entries: list, latest_end: str) -> tuple:
     current = [u for u in entries if near(u["end"], latest_end, 7) and days(u)]
     if not current:
         return None, None
-    annual_now = [u for u in current if 350 <= days(u) <= 380 and u["form"] in ANNUAL_FORMS]
+    annual_now = [u for u in current if 350 <= days(u) <= 380 and u["form"] in YEAR_FORMS]
     if annual_now:
         return annual_now[0]["val"], None
-    ytd = max(current, key=days)
-    if days(ytd) < 60 or days(ytd) > 300:
+    # Year-to-date: the longest period of 60-300 days ending at latest_end. Some 10-Qs also carry a
+    # trailing 12-month figure (FCBC 2026), which is not a year-to-date and is not picked.
+    ytds = [u for u in current if 60 <= days(u) <= 300]
+    if not ytds:
         return None, None
+    ytd = max(ytds, key=days)
     def gap_is(first, second, expected, tolerance):
         gap = _days_between(first, second)
         return gap is not None and abs(gap - expected) <= tolerance
-    annuals = [u for u in entries if 350 <= days(u) <= 380 and u["form"] in ANNUAL_FORMS
+    annuals = [u for u in entries if 350 <= days(u) <= 380 and u["form"] in YEAR_FORMS
                and gap_is(u["end"], ytd["start"], 1, 7)]
     prior = [u for u in entries if abs(days(u) - days(ytd)) <= 7 and gap_is(u["end"], ytd["end"], 365, 10)]
     if not annuals or not prior:
         return None, None
     if restated_after(prior[0], annuals[0]):
-        # The annual is on the old basis, the year-to-date and prior year-to-date on the new one:
-        # adding them mixes two businesses. No TTM until a 10-K on the new basis (Missing Data = FAIL).
-        return None, "restated"
-    return annuals[0]["val"] + ytd["val"] - prior[0]["val"], None
+        return None, "restated"            # the business changed (see RESTATEMENT_TOLERANCE)
+    return annuals[0]["val"] + ytd["val"] - value_as_of(prior[0], annuals[0].get("filed", "")), None
 
 
 
@@ -257,18 +275,20 @@ def ttm_and_tag(facts: dict, tags, latest_end: str, unit: str = "USD", only=None
     return None, None
 
 
-def choose_source(values: dict, largest: bool, last_resort=frozenset()):
-    """From {source index: TTM}: the largest (largest=True) or the first by index, preferring sources
-    outside `last_resort`. Returns (value, index) or (None, None)."""
+def choose_source(values: dict, largest: bool, duplicates=None):
+    """From {source index: TTM}: the largest (largest=True) or the first by index. `duplicates` maps a
+    source to the sources it repeats; it is ignored when any of those has a value.
+    Returns (value, index) or (None, None)."""
     if not values:
         return None, None
-    preferred = {i: v for i, v in values.items() if i not in last_resort} or values
+    preferred = {i: v for i, v in values.items()
+                 if not (duplicates and duplicates.get(i, frozenset()) & values.keys())}
     idx = max(preferred, key=lambda i: preferred[i]) if largest else min(preferred)
     return preferred[idx], idx
 
 
 def source_ttm(facts: dict, sources, latest_end: str, unit: str = "USD", only=None,
-               largest: bool = False, last_resort=frozenset()):
+               largest: bool = False, duplicates=None, valid=None):
     """
     (TTM, index of the source) ending at `latest_end`, or (None, None). A source's TTM exists when every
     tag in it has one (a multi-tag source is their sum). Among sources with a TTM: the first in order,
@@ -281,28 +301,28 @@ def source_ttm(facts: dict, sources, latest_end: str, unit: str = "USD", only=No
     for idx, tags in enumerate(sources):
         if only is not None and idx != only:
             continue
-        parts = [ttm_from_companyfacts(facts, tag, unit, latest_end) for tag in tags]
-        if all(part is not None for part in parts):
+        details = [ttm_detail(_facts_entries(facts, tag, unit), latest_end) for tag in tags]
+        if largest and any(reason == "restated" for _v, reason in details):
+            # A candidate for the total was rejected as restated: any other candidate is a part of
+            # it (BAC: lease income $2.3B stood in for $120B), so there is no value.
+            return None, None
+        parts = [value for value, _reason in details]
+        if all(part is not None for part in parts) and (valid is None or valid(idx, sum(parts))):
             values[idx] = sum(parts)
             if not largest:
                 break
-    return choose_source(values, largest, last_resort)
-
-
-RESTATEMENT_CHECK_TAGS = tuple(dict.fromkeys(
-    [tag for src in REVENUE_SOURCES for tag in src] + list(NET_INCOME_TAGS) + list(OPERATING_CF_TAGS)))
-
-
-def restated_since_annual(facts: dict, latest_end: str) -> bool:
-    """True when any revenue, net income or operating cash flow TTM would mix an annual report with
-    year-to-date figures restated after it (spin-off, discontinued operation)."""
-    return any(ttm_detail(_facts_entries(facts, tag), latest_end)[1] == "restated"
-               for tag in RESTATEMENT_CHECK_TAGS)
+    return choose_source(values, largest, duplicates)
 
 
 def revenue_ttm(facts: dict, latest_end: str, only=None):
     """(revenue TTM, source index) by the REVENUE_SOURCES rule."""
-    return source_ttm(facts, REVENUE_SOURCES, latest_end, only=only, largest=True, last_resort=REVENUE_LAST_RESORT)
+    def valid(idx, value):
+        if idx != NII_ALONE:
+            return True
+        gross = ttm_from_companyfacts(facts, "InterestAndDividendIncomeOperating", "USD", latest_end)
+        return gross is None or (gross > 0 and value >= NII_ALONE_MIN_SHARE * gross)
+    return source_ttm(facts, REVENUE_SOURCES, latest_end, only=only, largest=True,
+                      duplicates=REVENUE_DUPLICATES, valid=valid)
 
 
 def first_ttm(facts: dict, tags, latest_end: str, unit: str = "USD"):
@@ -364,6 +384,28 @@ def shares_at(facts: dict, latest_end: str):
     return None
 
 
+def diluted_shares_at(facts: dict, latest_end: str):
+    """Diluted weighted-average shares of the latest quarter ending at `latest_end`, or None."""
+    dated = []
+    for u in _facts_entries(facts, "WeightedAverageNumberOfDilutedSharesOutstanding", "shares"):
+        gap = _days_between(u["end"], latest_end)
+        if gap is not None and abs(gap) <= 7 and (u.get("val") or 0) >= MIN_SHARES:
+            dated.append(u)
+    return min(dated, key=lambda u: _days_between(u["start"], u["end"]) or 0)["val"] if dated else None
+
+
+def economic_shares(shares, diluted):
+    """
+    The share count for whole-company per-share figures (revenue, FCF): the larger of the EPS share
+    count and diluted shares. Net income in EPS is the listed company's share, but revenue and cash
+    flow are the whole company's, which belongs to all share classes: FLOC's founders hold an unlisted
+    class (diluted 91.4M vs 44.4M listed; FMP market cap uses 93.1M). For most companies the two
+    counts differ by 1-2%.
+    """
+    candidates = [n for n in (shares, diluted) if n and n >= MIN_SHARES]
+    return max(candidates) if candidates else None
+
+
 def values_from_companyfacts(facts: dict, latest_end: str) -> dict:
     """
     Every raw value _assemble needs, from one company's own filings, all ending at `latest_end`
@@ -402,6 +444,7 @@ def values_from_companyfacts(facts: dict, latest_end: str) -> dict:
         "inventory": instant_at(facts, "InventoryNet", latest_end),
         "cash": instant_at(facts, "CashAndCashEquivalentsAtCarryingValue", latest_end),
         "shares_outstanding": shares_at(facts, latest_end),
+        "shares_diluted": diluted_shares_at(facts, latest_end),
     }
 
 
@@ -463,24 +506,13 @@ def pick_eps(reported, computed, net_income, revenue_per_share):
 
 class EdgarProvider(DataProvider):
     """
-    Fetches bulk financial data from SEC EDGAR's Frames API.
-
-    The Frames API returns a single metric for ALL reporting companies
-    in one request. We fetch ~10 metrics and join them by CIK to build
-    complete fundamental profiles.
+    Fundamentals for every listed company from its own SEC filings (companyfacts API): TTM income
+    and cash-flow values, the balance sheet and the share count, all ending at the company's
+    latest periodic report.
     """
 
-    EDGAR_BASE_URL = "https://data.sec.gov/api/xbrl/frames"
     TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
     TICKERS_EXCHANGE_URL = "https://www.sec.gov/files/company_tickers_exchange.json"
-
-    # A TTM is accepted only when its four quarters end one after another (a quarter is 91 days,
-    # 52/53-week calendars give 84-98) and the newest one ends within TTM_LATEST_END_TOLERANCE_DAYS
-    # of the company's own latest-quarter end. The Frames API files a fiscal year under the
-    # calendar year it mostly overlaps, so a non-calendar filer's CY2025 row can be a year that
-    # ended 2025-07-31 (INTU, recorded); the end-date chain rejects it.
-    QUARTER_GAP_DAYS = (60, 125)
-    TTM_LATEST_END_TOLERANCE_DAYS = 20
 
     # SEC requires a User-Agent header with contact info
     HEADERS = {
@@ -501,14 +533,8 @@ class EdgarProvider(DataProvider):
         self._ticker_to_cik: dict[str, int] = {}
         self._cik_to_ticker: dict[int, str] = {}
         self._cik_to_company: dict[int, str] = {}
-        self._latest_quarter: str = ""            # frame name of the newest quarter with coverage
-        self._latest_ends: dict[int, str] = {}    # CIK -> period end in that frame (first tag wins)
         self.stale_excluded: dict = {}            # reason -> count of stocks dropped for an old or missing period end
-        self.ttm_stats: dict = {}                 # per metric: companies by TTM source (see _build_ttm)
-        self.backfill_stats: dict = {}            # companyfacts recoveries by field (see backfill)
-        self.off_frame_stats: dict = {}           # companies built from their own filings (see _build_from_companyfacts)
-        self._ttm_tag: dict = {}                  # metric -> {cik: tag} chosen by _build_ttm
-        self._frame_cache: dict = {}              # (namespace, tag, unit, frame) -> rows, one download per run
+        self.build_stats: dict = {}               # companies by build outcome (see _build_from_companyfacts)
         self._rate_lock = threading.Lock()
         self._request_times: list = []
         self.companyfacts_failures = 0             # companyfacts requests that failed after all retries
@@ -547,324 +573,6 @@ class EdgarProvider(DataProvider):
             self._cik_to_company.setdefault(cik, title)
 
         print(f"  Loaded {len(self._ticker_to_cik)} ticker mappings")
-
-    def _frame_rows(self, xbrl_tag: str, unit: str, frame: str, record_latest: bool = True,
-                    namespace: str = "us-gaap") -> dict:
-        """
-        One Frames API call: {CIK: (value, period end date)} for every company that reported it.
-        Remembers each company's end date in the latest-quarter frame (`_latest_ends`); parallel
-        callers pass record_latest=False and call _record_latest_ends in a fixed order instead.
-        """
-        cache_key = (namespace, xbrl_tag, unit, frame)
-        if cache_key in self._frame_cache:
-            result = self._frame_cache[cache_key]
-            if record_latest:
-                self._record_latest_ends(frame, result)
-            return result
-        url = f"{self.EDGAR_BASE_URL}/{namespace}/{xbrl_tag}/{unit}/{frame}.json"
-        try:
-            response = http_requests.get(url, headers=self.HEADERS, timeout=30)
-            if response.status_code != 200:
-                return {}
-            result = {}
-            for company in response.json().get("data", []):
-                cik, val, end = company.get("cik"), company.get("val"), company.get("end")
-                if cik is None or val is None:
-                    continue
-                result[cik] = (val, end)
-            self._frame_cache[cache_key] = result      # a frame is downloaded once per run
-            if record_latest:
-                self._record_latest_ends(frame, result)
-            return result
-        except Exception as e:
-            print(f"    Warning: Failed to fetch frame {xbrl_tag}/{frame}: {e}")
-            return {}
-    def _record_latest_ends(self, frame: str, rows: dict):
-        if frame == self._latest_quarter:
-            for cik, (_val, end) in rows.items():
-                if end:
-                    self._latest_ends.setdefault(cik, end)
-    def _fetch_frame(self, xbrl_tag: str, unit: str, is_instant: bool, year: int = None, quarter: str = None) -> dict[int, float]:
-        """
-        Fetch a single metric for all companies via the Frames API.
-        Args:
-            xbrl_tag: The XBRL taxonomy tag (e.g., "NetIncomeLoss")
-            unit: The unit (e.g., "USD" or "shares")
-            is_instant: True for balance sheet items (point-in-time),
-                       False for income statement items (period/duration)
-            year: Fiscal year (used when quarter is None)
-            quarter: Specific frame string override (e.g., "CY2026Q1", "CY2025Q4I")
-                    If provided, year and is_instant are ignored.
-        Returns:
-            Dict mapping CIK → value for all companies that reported this metric
-        """
-        if quarter:
-            frame = quarter
-        else:
-            fiscal_year = year or self._fiscal_year
-            frame = f"CY{fiscal_year}Q4I" if is_instant else f"CY{fiscal_year}"
-        return {cik: val for cik, (val, _end) in self._frame_rows(xbrl_tag, unit, frame).items()}
-    @staticmethod
-    def _quarters_ending(year: int, quarter: int) -> list:
-        """The four (year, quarter) pairs ending at (year, quarter), oldest first."""
-        out = []
-        for _ in range(4):
-            out.append((year, quarter))
-            quarter -= 1
-            if quarter == 0:
-                quarter, year = 4, year - 1
-        return out[::-1]
-    def _build_ttm(self, label: str, tags: list, shift_years: int = 0, same_tag_as: str = None,
-                   unit: str = "USD") -> dict:
-        """
-        TTM per company for one metric (tags merged, first tag wins), ending at the latest
-        reported quarter (shift_years=1: one year earlier, for the YoY comparison).
-        See ttm_ending_at_latest for the rules. Counts of companies with a row in the latest-quarter
-        frame, by outcome, are kept in `self.ttm_stats[label]`.
-        """
-        periods = self._quarters_ending(self._lq_year - shift_years, self._lq_q)
-        q4_year = next(y for y, q in periods if q == 4)
-        wanted = {(y, q): None for y, q in periods}
-        wanted.update({(q4_year, q): None for q in (1, 2, 3)})
-        # Frames are large; fetch them 4 at a time (SEC allows 10 requests/second), then merge the
-        # tags in fixed order so "first tag wins" does not depend on thread timing.
-        frames = [f"CY{y}Q{q}" for y, q in wanted] + [f"CY{q4_year}"]
-        jobs = [(tag, frame) for frame in frames for tag in tags]
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            fetched = list(pool.map(lambda job: self._frame_rows(job[0], unit, job[1], record_latest=False), jobs))
-        by_tag = {tag: {frame: {} for frame in frames} for tag in tags}
-        for (tag, frame), got in zip(jobs, fetched):
-            self._record_latest_ends(frame, got)
-            by_tag[tag][frame] = got
-        ciks = set()
-        for frames_of_tag in by_tag.values():
-            for got in frames_of_tag.values():
-                ciks.update(got)
-        result, stats = {}, {"direct": 0, "derived_q4": 0, "missing": 0, "misaligned": 0}
-        for cik in ciks:
-            # Prefer one tag (the first whose own quarters give a TTM). Otherwise combine the tags,
-            # one row per frame with the earlier tag winning (a company may file one item under
-            # different tags in its 10-K and 10-Qs). ttm_ending_at_latest checks the period chain
-            # either way, so periods are never mixed.
-            value, source = None, "missing"
-            candidates = [(tag, by_tag[tag]) for tag in tags]
-            if len(tags) > 1 and set(tags) <= COMBINABLE_TAGS:
-                merged = {frame: {} for frame in frames}
-                for _tag, frames_of_tag in candidates:
-                    for frame, got in frames_of_tag.items():
-                        if cik in got:
-                            merged[frame].setdefault(cik, got[cik])
-                candidates.append((COMBINED, merged))
-            if same_tag_as is not None:       # prior-year TTM: the tag the current TTM used
-                chosen = self._ttm_tag.get(same_tag_as, {}).get(cik)
-                candidates = [c for c in candidates if c[0] == chosen]
-            used = None
-            for used, frames_of_tag in candidates:
-                rows = {key: frames_of_tag[f"CY{key[0]}Q{key[1]}"].get(cik) for key in wanted}
-                annual = frames_of_tag[f"CY{q4_year}"].get(cik)
-                if annual is None and not any(rows.values()):
-                    continue
-                value, source = ttm_ending_at_latest(periods, rows, annual, self._latest_ends.get(cik), shift_years)
-                if value is not None:
-                    break
-            if value is not None:
-                self._ttm_tag.setdefault(label, {})[cik] = used
-            if cik in self._latest_ends:      # stats describe companies with a latest-quarter row
-                stats[source] += 1
-            if value is not None:
-                result[cik] = value
-        self.ttm_stats[label] = stats
-        print(f"    {label} (TTM ending at the latest quarter): {len(result)} companies "
-              f"(direct {stats['direct']}, derived Q4 {stats['derived_q4']}, "
-              f"no TTM {stats['missing']}, period mismatch {stats['misaligned']})")
-        return result
-    def _build_source_ttm(self, label: str, sources, shift_years: int = 0, unit: str = "USD",
-                          same_source_as: str = None, largest: bool = False, last_resort=frozenset()) -> dict:
-        """
-        TTM per company from ordered `sources` (see REVENUE_SOURCES): each tag's own TTM is built once,
-        then per company the first source whose tags all have a TTM wins (a multi-tag source is their
-        sum). The chosen source index is kept in self._ttm_tag[label]; `same_source_as` makes a
-        prior-year TTM use the source the current one used.
-        """
-        tags = []
-        for src in sources:
-            for tag in src:
-                if tag not in tags:
-                    tags.append(tag)
-        per_tag = {tag: self._build_ttm(f"{label}:{tag}", [tag], shift_years, unit=unit) for tag in tags}
-        chosen = self._ttm_tag.setdefault(label, {})
-        reference = self._ttm_tag.get(same_source_as, {}) if same_source_as else None
-        ciks = set()
-        for rows in per_tag.values():
-            ciks.update(rows)
-        result, by_source = {}, [0] * len(sources)
-        for cik in ciks:
-            candidates = range(len(sources)) if reference is None else [reference.get(cik)]
-            values = {}
-            for idx in candidates:
-                if idx is None:
-                    continue
-                parts = [per_tag[tag].get(cik) for tag in sources[idx]]
-                if all(part is not None for part in parts):
-                    values[idx] = sum(parts)
-            value, idx = choose_source(values, largest, last_resort)
-            if idx is not None:
-                result[cik] = value
-                chosen[cik] = idx
-                by_source[idx] += 1
-        self.ttm_stats[label] = {"companies": len(result),
-                                 "by_source": {"+".join(src): n for src, n in zip(sources, by_source)}}
-        print(f"    {label} (ordered sources): {len(result)} companies {self.ttm_stats[label]['by_source']}")
-        return result
-
-    def _fetch_all_frames(self) -> dict[str, dict[int, float]]:
-        """
-        Fetch all metrics from the Frames API using proper TTM for income statement items.
-
-        All periods are computed dynamically from today's date:
-        - Discovers the latest quarter with >= 4000 companies reporting
-        - TTM = sum of 4 most recent quarters (with annual+Q1 fallback for sparse Q4)
-        - Prior TTM = same derivation, one year earlier (for YoY growth)
-        - Balance sheet = latest quarter instant + prior quarter fallback
-        - Shares = CommonStockSharesOutstanding instant + WeightedAverageDiluted fallback
-
-        No hardcoded dates — adapts automatically as new quarters become available.
-        """
-        print(f"  Fetching EDGAR frames for TTM calculation...")
-        all_data = {}
-
-        # =============================================
-        # INCOME STATEMENT: Build TTM per company
-        # =============================================
-        # Dynamically determine the 4 most recent quarters based on current date.
-        # Then validate which ones have adequate EDGAR coverage.
-        # TTM = sum of most recent 4 quarters with data.
-
-        # Tag lists and ordered sources are module constants (NET_INCOME_TAGS, REVENUE_SOURCES, ...), shared with companyfacts.
-
-        # Determine latest available quarter with adequate coverage
-        # by testing NetIncomeLoss frames from newest to oldest
-        today = _today()
-        current_year = today.year
-        current_month = today.month
-
-        # Generate candidate quarters (most recent 6, newest first)
-        candidate_quarters = []
-        y, q = current_year, ((current_month - 1) // 3)  # q=0 means Q1 just ended
-        if q == 0:
-            y -= 1
-            q = 4
-        for _ in range(6):
-            candidate_quarters.append(f"CY{y}Q{q}")
-            q -= 1
-            if q == 0:
-                q = 4
-                y -= 1
-
-        # Find the latest quarter with >= 4000 companies (adequate coverage)
-        print(f"  Finding latest quarter with coverage (candidates: {candidate_quarters[:4]})...")
-        latest_quarter = None
-        for cq in candidate_quarters:
-            test_data = self._fetch_frame("NetIncomeLoss", "USD", False, quarter=cq)
-            count = len(test_data)
-            print(f"    {cq}: {count} companies")
-            time.sleep(0.1)
-            if count >= 4000:
-                latest_quarter = cq
-                break
-
-        if not latest_quarter:
-            # Fallback: use the first candidate with any data
-            latest_quarter = candidate_quarters[0]
-            print(f"    Warning: no quarter with 4000+ companies, using {latest_quarter}")
-
-        self._latest_quarter = latest_quarter
-        self._latest_ends = {}
-
-        # Build the 4 TTM quarters from the latest
-        # Parse latest_quarter (e.g., "CY2026Q1") → year=2026, quarter=1
-        lq_year = int(latest_quarter[2:6])
-        lq_q = int(latest_quarter[7])
-
-        self._lq_year, self._lq_q = lq_year, lq_q
-        self.ttm_stats = {}
-        self._ttm_tag = {}      # metric -> {cik: tag the TTM came from}; prior-year TTMs reuse it
-        print(f"  TTM quarters: {[f'CY{y}Q{q}' for y, q in self._quarters_ending(lq_year, lq_q)]}")
-        # Every TTM ends at the company's latest reported quarter (see _build_ttm). A company
-        # whose quarters cannot be assembled for that period gets no value here; the
-        # companyfacts backfill may recover it, otherwise the field stays None (Missing Data = FAIL).
-        all_data["net_income"] = self._build_ttm("net_income", NET_INCOME_TAGS)
-        all_data["revenue"] = self._build_source_ttm("revenue", REVENUE_SOURCES, largest=True,
-                                                     last_resort=REVENUE_LAST_RESORT)
-        all_data["eps_reported"] = self._build_source_ttm("eps_reported", EPS_SOURCES, unit="USD-per-shares")
-        all_data["interest_expense"] = self._build_ttm("interest_expense", INTEREST_EXPENSE_TAGS)
-        all_data["capex"] = self._build_ttm("capex", CAPEX_TAGS)
-        all_data["operating_income"] = self._build_ttm("operating_income", OPERATING_INCOME_TAGS)
-        all_data["operating_cash_flow"] = self._build_ttm("operating_cash_flow", OPERATING_CF_TAGS)
-        # Prior TTM for YoY growth: the same derivation, one year earlier
-        all_data["prev_revenue"] = self._build_source_ttm("prev_revenue", REVENUE_SOURCES, shift_years=1,
-                                                          same_source_as="revenue")
-        for metric_name, xbrl_tags in [("net_income", NET_INCOME_TAGS),
-                                        ("operating_income", OPERATING_INCOME_TAGS)]:
-            all_data[f"prev_{metric_name}"] = self._build_ttm(f"prev_{metric_name}", xbrl_tags, shift_years=1,
-                                                              same_tag_as=metric_name)
-        # =============================================
-        # BALANCE SHEET: latest quarter instant only. A prior-quarter balance sheet is never used
-        # in its place: ratios would combine a balance sheet a quarter older than the TTM.
-        # =============================================
-        # Instant frames use "I" suffix (e.g., CY2026Q1I)
-        balance_primary = f"{latest_quarter}I"
-        balance_metrics = {
-            "stockholders_equity": ("StockholdersEquity", "USD"),
-            "liabilities": ("Liabilities", "USD"),
-            "assets_current": ("AssetsCurrent", "USD"),
-            "liabilities_current": ("LiabilitiesCurrent", "USD"),
-            "shares_outstanding": ("CommonStockSharesOutstanding", "shares"),
-            "inventory": ("InventoryNet", "USD"),
-            "cash": ("CashAndCashEquivalentsAtCarryingValue", "USD"),
-        }
-        for metric_name, (xbrl_tag, unit) in balance_metrics.items():
-            frame_data = self._fetch_frame(xbrl_tag, unit, False, quarter=balance_primary)
-            all_data[metric_name] = frame_data
-            print(f"    {metric_name} ({balance_primary}): {len(frame_data)} companies")
-            time.sleep(0.1)
-        # Stockholders equity fallback: companies with consolidated subsidiaries
-        # report StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest
-        # instead of plain StockholdersEquity
-        equity_data = all_data.get("stockholders_equity", {})
-        equity_alt_tag = "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"
-        for cik, val in self._fetch_frame(equity_alt_tag, "USD", False, quarter=balance_primary).items():
-            if cik not in equity_data:
-                equity_data[cik] = val
-        time.sleep(0.1)
-        all_data["stockholders_equity"] = equity_data
-        print(f"    stockholders_equity (with NCI fallback): {len(equity_data)} companies")
-        # Shares fallback when no CommonStockSharesOutstanding: BASIC weighted-average shares first,
-        # then diluted. Net income here is the parent's share (NetIncomeLoss), and basic shares are the
-        # parent's shares. Diluted shares of an Up-C count the insiders' units as if converted: FLOC
-        # (2026-12-01) basic 44.4M vs diluted 91.4M, so EPS came out $0.63 vs $1.32 public (Google, FMP).
-        # Order: balance-sheet count, the cover-page count (dei, the same source shares_at uses), basic,
-        # then diluted weighted average. A count under MIN_SHARES is a scaling error in the filing (NPK
-        # tags basic weighted shares in thousands: 7,168 vs cover page 7,138,094) and is never used.
-        shares_data = {c: v for c, v in all_data.get("shares_outstanding", {}).items() if v and v >= MIN_SHARES}
-        added = {}
-        cover = self._frame_rows("EntityCommonStockSharesOutstanding", "shares", f"{latest_quarter}I",
-                                 record_latest=False, namespace="dei")
-        time.sleep(0.1)
-        sources = [("dei:EntityCommonStockSharesOutstanding", {c: v for c, (v, _e) in cover.items()})]
-        for tag in ("WeightedAverageNumberOfSharesOutstandingBasic", "WeightedAverageNumberOfDilutedSharesOutstanding"):
-            sources.append((tag, self._fetch_frame(tag, "shares", False, quarter=latest_quarter)))
-            time.sleep(0.1)
-        for tag, fallback in sources:
-            added[tag] = 0
-            for cik, val in fallback.items():
-                if cik not in shares_data and val and val >= MIN_SHARES:
-                    shares_data[cik] = val
-                    added[tag] += 1
-        all_data["shares_outstanding"] = shares_data
-        print(f"    shares_outstanding (+ basic, then diluted fallback): {added} = {len(shares_data)} total")
-
-        return all_data
 
     def get_stock_universe(self) -> list[str]:
         """
@@ -948,49 +656,22 @@ class EdgarProvider(DataProvider):
 
     def get_fundamentals_batch(self, symbols: list[str]) -> list[StockFundamentals]:
         """
-        Fetch fundamentals for multiple stocks using the bulk Frames API.
+        Every requested stock from its own filings (companyfacts, one request per company, ~9/s).
 
-        This is the efficient path — ~10 API calls regardless of how many
-        stocks are in the list. We fetch all metrics in bulk, then filter
-        to only the requested symbols.
+        The SEC bulk Frames API is not used: its rows carry no filing date (so a restatement is
+        invisible), it files a fiscal year under the calendar year it mostly overlaps, and its annual
+        rows were mis-scaled for some filers (RCMT FY2025 net income 16,334,000,000 vs $16.3M filed,
+        2026-12-01). Raises ProviderError when fewer than MIN_BUILT_SHARE of the companies are built.
         """
         self._load_ticker_mapping()
-
-        # Fetch all metrics in bulk (~10 requests for entire market)
-        all_frames = self._fetch_all_frames()
-
-        # Build CIK set for requested symbols
-        requested_ciks = {}
-        for symbol in symbols:
-            cik = self._ticker_to_cik.get(symbol)
-            if cik:
-                requested_ciks[cik] = symbol
-
-        # Assemble per-company fundamentals. A company with no row in the latest-quarter frame
-        # (its latest quarter is a fiscal Q4 filed in a 10-K, SEC filed it under an earlier calendar
-        # quarter, or it files a 20-F/40-F) is built from its own filings instead, so its values end
-        # at its real latest period and never mix periods from the bulk frames.
-        results, off_frame = [], []
-        for cik, symbol in requested_ciks.items():
-            if cik not in self._latest_ends:
-                off_frame.append((symbol, cik))
-                continue
-            stock = self._assemble(symbol, cik, {key: rows.get(cik) for key, rows in all_frames.items()})
-            if stock is not None:
-                results.append(stock)
-            else:
-                off_frame.append((symbol, cik))   # in the latest frame for another metric only
-
+        pairs = [(symbol, self._ticker_to_cik[symbol]) for symbol in dict.fromkeys(symbols)
+                 if self._ticker_to_cik.get(symbol)]
+        results = self._build_from_companyfacts(pairs)
         print(f"  Built fundamentals for {len(results)}/{len(symbols)} stocks")
-
-        # Backfill stocks with missing metrics from non-standard fiscal years
-        self._backfill_missing_from_companyfacts(results)
-        results.extend(self._build_from_companyfacts(off_frame))
-        if requested_ciks and len(results) < self.MIN_BUILT_SHARE * len(requested_ciks):
-            raise ProviderError(f"Step 1 built {len(results)} of {len(requested_ciks)} companies "
+        if pairs and len(results) < self.MIN_BUILT_SHARE * len(pairs):
+            raise ProviderError(f"Step 1 built {len(results)} of {len(pairs)} companies "
                                 f"(floor {self.MIN_BUILT_SHARE:.0%}); companyfacts failures: {self.companyfacts_failures}")
-        # Every stock carries the end date of its latest quarter; fundamentals older than
-        # EDGAR_MAX_AGE_DAYS (or undated) are not passed on as current.
+        # Fundamentals older than EDGAR_MAX_AGE_DAYS (or undated) are not passed on as current.
         results = self._apply_period_end(results)
 
         # Coverage report: log how many stocks have data for each key metric
@@ -1067,16 +748,15 @@ class EdgarProvider(DataProvider):
 
     def _build_from_companyfacts(self, pairs: list) -> list:
         """
-        Build companies that have no row in the latest-quarter frame from their own filings: every
-        value ends at the company's latest periodic report (facts_latest_end), so a fiscal-Q4 10-K,
-        a quarter SEC filed under an earlier calendar frame, or a 20-F/40-F is used as it is.
-        `period_end` is that date; _apply_period_end then drops it if it is too old.
+        Build each (symbol, CIK) from the company's own filings (companyfacts): every value ends at
+        the company's latest periodic report (facts_latest_end), whatever its fiscal calendar or form
+        (10-Q, 10-K, 20-F, 40-F). `period_end` is that date; _apply_period_end drops it if too old.
         """
-        self.off_frame_stats = {"needed": len(pairs), "built": 0, "no_facts": 0, "no_period": 0,
+        self.build_stats = {"needed": len(pairs), "built": 0, "no_facts": 0, "no_period": 0,
                                 "no_core_values": 0, "error": 0}
         if not pairs:
             return []
-        print(f"  Off-frame build: {len(pairs)} companies from their own filings (companyfacts)...")
+        print(f"  Building {len(pairs)} companies from their own filings (companyfacts)...")
         lock = threading.Lock()
 
         def build(pair):
@@ -1102,21 +782,20 @@ class EdgarProvider(DataProvider):
                 except ProviderError:
                     raise                                  # SEC outage (circuit breaker): fail the run
                 except Exception as e:                     # one odd filing: counted; the floor catches a systemic bug
-                    print(f"    off-frame build error {futures[future][0]} (CIK {futures[future][1]}): {type(e).__name__}: {e}")
+                    print(f"    build error {futures[future][0]} (CIK {futures[future][1]}): {type(e).__name__}: {e}")
                     outcome, stock = "error", None
                 with lock:
-                    self.off_frame_stats[outcome] += 1
+                    self.build_stats[outcome] += 1
                 if stock is not None:
                     built.append(stock)
         built.sort(key=lambda st: st.symbol)
-        print(f"  Off-frame build: {self.off_frame_stats}")
+        print(f"  Build: {self.build_stats}")
         return built
 
     def _assemble(self, symbol: str, cik: int, v: dict):
         """
         One company's StockFundamentals from raw TTM, balance-sheet and share values (keys as in
-        _fetch_all_frames). Both sources use it: the bulk frames and the company's own filings
-        (companyfacts), so ratios are computed one way. None when net income and equity are both missing.
+        values_from_companyfacts). None when net income and equity are both missing.
         """
         net_income = v.get("net_income")
         revenue = v.get("revenue")
@@ -1141,8 +820,11 @@ class EdgarProvider(DataProvider):
 
         # Calculate ratios
         computed_eps = net_income / shares if net_income is not None and shares and shares > 0 else None
-        revenue_per_share = revenue / shares if revenue and shares and shares > 0 else None
-        eps, eps_basis = pick_eps(v.get("eps_reported"), computed_eps, net_income, revenue_per_share)
+        whole = economic_shares(shares, v.get("shares_diluted"))
+        revenue_per_share = revenue / whole if revenue and whole else None
+        # plausibility on the EPS share basis: a profit per listed share vs revenue per listed share
+        eps, eps_basis = pick_eps(v.get("eps_reported"), computed_eps, net_income,
+                                  revenue / shares if revenue and shares and shares > 0 else None)
         # D/E: (Total Liabilities - Current Liabilities) / Equity
         # Uses broadest tags (4,800+ coverage) instead of specific LongTermDebt (1,600)
         noncurrent_liabilities = None
@@ -1175,11 +857,11 @@ class EdgarProvider(DataProvider):
 
         # Free cash flow per share (operating cash flow - capex) / shares
         # A missing capex is not zero: without it FCF is None (Missing Data = FAIL). A capex
-        # row of 0 is a reported zero and is used. Companyfacts recovers the rest (see backfill).
+        # row of 0 is a reported zero and is used.
         fcf_per_share = None
-        if operating_cf is not None and capex is not None and shares and shares > 0:
+        if operating_cf is not None and capex is not None and whole:
             fcf = operating_cf - capex  # capex is positive in EDGAR
-            fcf_per_share = fcf / shares
+            fcf_per_share = fcf / whole
 
         # Interest Coverage Ratio: Operating Income / Interest Expense
         # Measures how easily a company can pay interest on its debt.
@@ -1229,9 +911,6 @@ class EdgarProvider(DataProvider):
             dividend_yield=None,
             payout_ratio=None,
         )
-        # The share count every per-share value of this record was divided by; the companyfacts
-        # backfill reuses it so one record never mixes share counts (not serialized: not a field).
-        stock._shares = shares if shares and shares > 0 else None
         return stock
 
     # A run that builds fewer than this share of its universe failed somewhere (SEC errors, a parsing
@@ -1241,9 +920,8 @@ class EdgarProvider(DataProvider):
     MIN_BUILT_SHARE = 0.85
 
     def run_stats(self) -> dict:
-        """Counts for the Step 1 metadata: where each company's data came from and what was dropped."""
-        return {"off_frame": self.off_frame_stats, "backfill": self.backfill_stats,
-                "stale_excluded": self.stale_excluded, "ttm": self.ttm_stats,
+        """Counts for the Step 1 metadata: how each company was built and what was dropped."""
+        return {"build": self.build_stats, "stale_excluded": self.stale_excluded,
                 "companyfacts_failures": self.companyfacts_failures,
                 "companyfacts_attempts": self.companyfacts_attempts,
                 "companyfacts_failure_reasons": self.companyfacts_failure_reasons}
@@ -1257,8 +935,6 @@ class EdgarProvider(DataProvider):
         kept = []
         self.stale_excluded = {"too_old": 0, "no_period_end": 0}
         for stock in results:
-            if getattr(stock, "period_end", None) is None:
-                stock.period_end = self._latest_ends.get(self._ticker_to_cik.get(stock.symbol))
             age = age_days(stock.period_end, _today())
             if age is None or age < 0:
                 self.stale_excluded["no_period_end"] += 1
@@ -1270,150 +946,6 @@ class EdgarProvider(DataProvider):
             print(f"  Excluded {self.stale_excluded['too_old']} stocks with a latest quarter older than "
                   f"{EDGAR_MAX_AGE_DAYS} days and {self.stale_excluded['no_period_end']} with no period end")
         return kept
-
-    @staticmethod
-    def _needs_icr(stock) -> bool:
-        de = getattr(stock, 'debt_to_equity', None)
-        return de is not None and de > 1.0 and getattr(stock, 'interest_coverage_ratio', None) is None
-    def _backfill_missing_from_companyfacts(self, results: list) -> list:
-        """
-        Backfill stocks with missing critical metrics using per-company companyfacts API.
-
-        The Frames API uses calendar-year quarters (CYxxQx) which misses companies
-        with non-standard fiscal years (e.g., EZPW ends Sept 30). For these, we
-        fetch their individual companyfacts JSON and compute TTM from their actual
-        fiscal quarters.
-
-        Rate limited to 10 req/sec (SEC limit) using ThreadPoolExecutor + pacer.
-        Every recovered value ends at the company's latest reported quarter (ttm_from_companyfacts);
-        otherwise the field stays None. With the frame TTM no longer filled by the stale Q1 fallback,
-        about 4,100 stocks need this on 2026-11-22 (almost all for operating cash flow), 460 s or more.
-        """
-        from concurrent.futures import as_completed
-        import threading
-
-        COMPANYFACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json"
-
-        # Every frames-built company is read once from its own filings: the frames carry no filing
-        # dates, so a restatement (spin-off, discontinued operation) is only visible here, and the
-        # same read fills metrics the frames could not give.
-        needs_backfill = [(stock, self._ticker_to_cik[stock.symbol]) for stock in results
-                          if self._ticker_to_cik.get(stock.symbol)]
-        if not needs_backfill:
-            print(f"  Backfill: No stocks need companyfacts backfill")
-            return results
-
-        print(f"  Backfill: {len(needs_backfill)} stocks need companyfacts data...")
-        self.backfill_stats = {"needed": len(needs_backfill), "fcf_per_share": 0, "operating_margin": 0,
-                               "eps": 0, "revenue_per_share": 0, "interest_coverage_ratio": 0,
-                               "restated_rebuilt": 0}
-        stats_lock = threading.Lock()
-        def recovered(field: str):
-            with stats_lock:
-                self.backfill_stats[field] += 1
-
-        rate_limited_fetch = self._fetch_companyfacts
-
-        def backfill_stock(stock_cik_pair):
-            """Fetch and compute missing metrics for one stock."""
-            stock, cik = stock_cik_pair
-            facts = rate_limited_fetch(cik)
-            if not facts:
-                return
-
-            # Recency check: skip stocks whose most recent filing is older than 180 days
-            facts_end = facts_latest_end(facts)
-            if not facts_end:
-                return
-            try:
-                if (_today() - date.fromisoformat(facts_end)).days > 180:
-                    return  # Data too stale
-            except ValueError:
-                return
-            # Every recovered value must end at the same quarter as the bulk Frames data.
-            latest_end = self._latest_ends.get(cik) or facts_end
-            if getattr(stock, "period_end", None) is None:
-                stock.period_end = latest_end
-            if restated_since_annual(facts, latest_end):
-                # The frame TTMs combine an annual on the old basis with restated quarters: rebuild
-                # every value from the company's own filings (restated TTMs become None).
-                rebuilt = self._assemble(stock.symbol, cik, values_from_companyfacts(facts, latest_end))
-                for name in StockFundamentals.__dataclass_fields__:
-                    if name not in ("symbol", "company_name", "period_end"):
-                        setattr(stock, name, getattr(rebuilt, name) if rebuilt is not None else None)
-                stock._shares = getattr(rebuilt, "_shares", None)
-                recovered("restated_rebuilt")
-                return
-            # Shares: the count this record's other per-share values were divided by; else the count
-            # dated at the latest period. The old "newest CommonStockSharesOutstanding at any date" gave
-            # DUOL one share class (16.65M of 49.84M), so its FCF per share was 3x FMP's (2026-12-01).
-            shares = getattr(stock, "_shares", None) or shares_at(facts, latest_end)
-            if not shares or shares <= 0:
-                return
-
-            # Backfill operating cash flow → FCF
-            if getattr(stock, 'fcf_per_share', None) is None:
-                ocf = first_ttm(facts, OPERATING_CF_TAGS, latest_end)
-                capex = first_ttm(facts, CAPEX_TAGS, latest_end)
-                if ocf is not None and capex is not None:   # no capex tag: FCF stays None, never ocf - 0
-                    fcf = ocf - capex
-                    stock.fcf_per_share = round(fcf / shares, 4)
-                    recovered("fcf_per_share")
-
-            # Backfill operating income → operating margin
-            if getattr(stock, 'operating_margin', None) is None:
-                op_income = first_ttm(facts, OPERATING_INCOME_TAGS, latest_end)
-                revenue = revenue_ttm(facts, latest_end)[0]
-                if op_income is not None and revenue and revenue > 0:
-                    stock.operating_margin = round(op_income / revenue, 4)
-                    recovered("operating_margin")
-
-            # Backfill interest coverage (operating income / interest expense) for stocks whose D/E > 1.0
-            if self._needs_icr(stock):
-                op_income = first_ttm(facts, OPERATING_INCOME_TAGS, latest_end)
-                interest = first_ttm(facts, INTEREST_EXPENSE_TAGS, latest_end)
-                if op_income and interest and interest > 0:
-                    stock.interest_coverage_ratio = op_income / interest
-                    recovered("interest_coverage_ratio")
-            # Backfill net income → EPS
-            if getattr(stock, 'eps', None) is None:
-                net_income = first_ttm(facts, NET_INCOME_TAGS, latest_end)
-                reported = source_ttm(facts, EPS_SOURCES, latest_end, unit="USD/shares")[0]
-                revenue = revenue_ttm(facts, latest_end)[0]
-                eps, basis = pick_eps(reported, net_income / shares if net_income is not None else None,
-                                      net_income, revenue / shares if revenue else None)
-                if eps is not None:
-                    stock.eps = round(eps, 4)
-                    stock.eps_basis = basis
-                    recovered("eps")
-
-            # Backfill revenue → revenue_per_share
-            if getattr(stock, 'revenue_per_share', None) is None:
-                revenue = revenue_ttm(facts, latest_end)[0]
-                if revenue is not None and shares > 0:
-                    stock.revenue_per_share = round(revenue / shares, 4)
-                    recovered("revenue_per_share")
-
-        # Execute backfill with 8 threads (stays under 10 req/sec with rate limiter)
-        backfilled = 0
-        with ThreadPoolExecutor(max_workers=8) as executor:
-            futures = {executor.submit(backfill_stock, pair): pair for pair in needs_backfill}
-            for future in as_completed(futures):
-                try:
-                    future.result()
-                    stock = futures[future][0]
-                    if getattr(stock, 'fcf_per_share', None) is not None:
-                        backfilled += 1
-                except ProviderError:
-                    raise                                  # SEC outage (circuit breaker): fail the run
-                except Exception as e:                     # one odd filing: counted, the stock keeps its frame values
-                    print(f"    backfill error {futures[future][0].symbol}: {type(e).__name__}: {e}")
-                    with stats_lock:
-                        self.backfill_stats["error"] = self.backfill_stats.get("error", 0) + 1
-
-        print(f"  Backfill complete: {backfilled}/{len(needs_backfill)} stocks got FCF data; "
-              f"recovered from companyfacts: {self.backfill_stats}")
-        return results
 
     def get_rate_limit_delay(self) -> float:
         """SEC asks for max 10 requests/second. 0.12s = ~8 req/sec (safe)."""

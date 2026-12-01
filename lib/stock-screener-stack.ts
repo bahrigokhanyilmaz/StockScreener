@@ -102,7 +102,7 @@ export class StockScreenerStack extends cdk.Stack {
       description: 'Step 0: Skip the pipeline on weekends/market holidays (data-driven via Polygon)',
     });
 
-    // Step 1: EDGAR Bulk Fundamentals (pure data fetch, no filtering)
+    // Step 1: EDGAR fundamentals from each company's own filings (pure data fetch, no filtering)
     const fundamentalsFetcher = new PythonFunction(this, 'FundamentalsFetcher', {
       functionName: 'stock-screener-fundamentals-fetcher',
       entry: path.join(__dirname, '../lambdas/fundamentals-fetcher'),
@@ -110,13 +110,13 @@ export class StockScreenerStack extends cdk.Stack {
       handler: 'handler',
       runtime: lambda.Runtime.PYTHON_3_12,
       architecture: lambda.Architecture.ARM_64,
-      timeout: cdk.Duration.minutes(15),   // 507 s measured 2026-11-22: frames + ~4,100 companyfacts recoveries at 9 req/s
+      timeout: cdk.Duration.minutes(15),   // 538 s measured 2026-12-01: ~4,600 companyfacts requests at 9 req/s
       memorySize: 512,
       environment: {
         PROVIDER: 'edgar',
         RAW_DATA_BUCKET: rawDataBucket.bucketName,
       },
-      description: 'Step 1: EDGAR bulk fundamentals for entire US market',
+      description: 'Step 1: EDGAR companyfacts fundamentals for every listed US company',
     });
 
     // Step 2 & 4: Stock Screener (same Lambda, called twice — pre-screen and full screen)
@@ -578,8 +578,8 @@ export class StockScreenerStack extends cdk.Stack {
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
     }).addAlarmAction(new cloudwatchActions.SnsAction(alertTopic));
 
-    // Step 1 builds ~4,600 companies from the bulk frames plus ~900 from their own filings
-    // (rate-limited SEC calls); alert at 800 s so growth is seen before the 900 s timeout.
+    // Step 1 builds ~4,600 companies from their own filings (rate-limited SEC calls, 538 s on
+    // 2026-12-01); alert at 800 s so growth is seen before the 900 s timeout.
     new cloudwatch.Alarm(this, 'Step1DurationAlarm', {
       alarmName: 'stock-screener-step1-duration',
       alarmDescription: 'Step 1 (EDGAR fundamentals) ran 800 s or longer; the Lambda timeout is 900 s',

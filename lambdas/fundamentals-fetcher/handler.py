@@ -4,7 +4,7 @@ Fundamentals Fetcher Lambda
 Step 1 in the pipeline.
 
 Single responsibility: Fetch fundamental financial data for the stock universe
-via the SEC EDGAR Frames API.
+from each company's own SEC filings (EDGAR companyfacts API).
 
 This Lambda does NOT filter or enrich. It fetches raw data and passes it
 forward. Separation of concerns:
@@ -12,8 +12,7 @@ forward. Separation of concerns:
 - Step 2 (screener): Filter and rank
 - Step 3 (enrichment): Add price data to top candidates
 
-The EDGAR Frames API gives us ALL companies in ~10 API calls (bulk).
-No per-stock iteration needed.
+One companyfacts request per company (~4,600 companies, about 9 minutes at SEC's rate limit).
 
 Environment Variables:
     PROVIDER          - Data provider to use ("edgar" or "fmp")
@@ -84,8 +83,6 @@ def handler(event, context):
     Fetches fundamental data for the full stock universe via EDGAR.
     Returns ALL stocks with whatever data EDGAR provides — no filtering here.
 
-    The EDGAR Frames API is bulk: ~10 requests fetches data for ~5,000 companies.
-    No batching needed (unlike per-stock APIs).
 
     Args:
         event: Can contain 'universe' (pre-supplied ticker list) for testing
@@ -112,7 +109,7 @@ def handler(event, context):
             print(f"FATAL: Could not discover stock universe: {e}")
             raise
 
-    # Fetch fundamentals (EDGAR: bulk, ~10 API calls regardless of universe size)
+    # Fetch fundamentals (EDGAR: one companyfacts request per company)
     print("Fetching fundamentals...")
     results = provider.get_fundamentals_batch(universe)
 

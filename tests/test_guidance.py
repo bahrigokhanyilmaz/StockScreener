@@ -151,7 +151,10 @@ def test_input_trims_snippets_and_skips_articles_without_text():
     text, meta = g.build_guidance_input(arts)
     assert "s" * g.SNIPPET_CHARS in text and "s" * (g.SNIPPET_CHARS + 1) not in text
     assert "z" * 50 not in text
-    assert g.build_guidance_input([]) == ("", {"input_chars": 0, "input_titles": [], "input_sha": None})
+    assert g.build_guidance_input([]) == ("", {"input_chars": 0, "input_titles": [], "input_sha": None,
+                                               "release_accession": None, "consensus_as_of": None})
+    assert g.build_guidance_input([], consensus={"as_of": "2026-11-04", "eps_fy1": 3.2,
+                                                 "eps_fy1_period_end": "2027-01-03"})[0] == ""   # no text to compare
 
 
 # ---------- selection: idempotency, cap, priority ----------
@@ -344,3 +347,59 @@ def test_penalty_components_match_score_calculator_points():
     sys.path.insert(0, os.path.join(LAMBDAS_DIR, "score-calculator"))
     import guidance_penalty as gp
     assert set(g.PENALTY_COMPONENTS) == {(n, v) for n, v, _ in gp.POINTS}
+
+
+# ---------- SEC 8-K release as the fixed primary source (2026-12-01) ----------
+SEC_FIXTURES = os.path.join(os.path.dirname(__file__), "fixtures", "sec")
+import sec_release as sr  # noqa: E402
+
+
+def hlio_release():
+    files = {
+        sr.SUBMISSIONS_URL.format(cik=1024795): open(os.path.join(SEC_FIXTURES, "hlio_submissions.json")).read(),
+        sr.INDEX_URL.format(cik=1024795, acc_nodash="000119312526450071", acc="0001193125-26-450071"):
+            open(os.path.join(SEC_FIXTURES, "hlio_8k_2026-11-05_index.htm")).read(),
+        "https://www.sec.gov/Archives/edgar/data/1024795/000119312526450071/hlio-ex99_1.htm":
+            open(os.path.join(SEC_FIXTURES, "hlio_8k_2026-11-05_ex99_1.htm"), encoding="utf-8").read(),
+    }
+    return sr.fetch_earnings_release(1024795, "2026-11-05", files.get)
+
+
+CONSENSUS = {"as_of": "2026-11-04", "revenue_fy1": 910_000_000, "eps_fy1": 3.2,
+             "eps_fy1_period_end": "2027-01-03", "eps_fy1_analysts": 4, "eps_fy2": 3.6,
+             "eps_fy2_period_end": "2028-01-02"}
+
+
+@pytest.mark.regression
+def test_release_is_the_primary_source_and_the_input_no_longer_depends_on_the_feed():
+    """The 7/24 verdict flips (2026-12-01) came from different feed text on different days. With the
+    8-K release first, two different feeds still share the same primary text, and the release carries
+    the outlook table (prior FY26 sales $880-900M, new $895-902M, 4Q26 $205-212M)."""
+    release = hlio_release()
+    assert release["accession"] == "0001193125-26-450071" and release["filed"] == "2026-11-05"
+    feed_a = hlio_articles()
+    feed_b = feed_a[: len(feed_a) // 2]
+    text_a, meta_a = g.build_guidance_input(feed_a, release, CONSENSUS)
+    text_b, _ = g.build_guidance_input(feed_b, release, CONSENSUS)
+    primary_a, primary_b = text_a.split("\n\nANALYST CONSENSUS")[0], text_b.split("\n\nANALYST CONSENSUS")[0]
+    assert primary_a == primary_b and primary_a.startswith("PRIMARY SOURCE: SEC 8-K earnings release")
+    for figure in ("$880 to $900 million", "$895 to $902 million", "$205 to $212 million"):
+        assert figure in primary_a
+    assert "ANALYST CONSENSUS BEFORE THE RELEASE (FMP, recorded 2026-11-04)" in text_a
+    assert "fiscal year ending 2027-01-03: revenue $910.0 million, EPS $3.20 (4 analysts)" in text_a
+    assert meta_a["release_accession"] == "0001193125-26-450071" and meta_a["consensus_as_of"] == "2026-11-04"
+    assert len(text_a) <= g.MAX_INPUT_CHARS and "LONGER COVERAGE: Helios (HLIO) Q3 2026 Earnings Call" in text_a
+
+
+@pytest.mark.unit
+def test_signal_records_the_release_and_consensus_it_came_from():
+    stock_with_release = stock(earnings_release=hlio_release(), consensus_before=CONSENSUS)
+    signal = g.extract_guidance(stock_with_release, FakeBedrock(HLIO_REPLY), "m", NOW)
+    assert signal["release_accession"] == "0001193125-26-450071" and signal["consensus_as_of"] == "2026-11-04"
+    assert g.extract_guidance(stock(), FakeBedrock(HLIO_REPLY), "m", NOW)["release_accession"] is None
+
+
+@pytest.mark.unit
+def test_prompt_compares_guidance_with_the_recorded_consensus_by_fiscal_period():
+    assert "ANALYST CONSENSUS BEFORE THE RELEASE" in g.GUIDANCE_PROMPT
+    assert "same fiscal period" in g.GUIDANCE_PROMPT and "SEC 8-K release" in g.GUIDANCE_PROMPT

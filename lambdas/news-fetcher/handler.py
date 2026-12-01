@@ -30,7 +30,7 @@ import json
 import os
 import time
 import urllib.request
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import boto3
 
@@ -39,6 +39,7 @@ from news_select import (EVENT_WINDOW_DAYS, GUIDANCE_WINDOW_DAYS, cap_articles, 
                          filter_company_articles, is_title_evidence, needs_older_page, newest_date,
                          plan_tickertick_calls, split_by_freshness)
 from news_text import EVENT_EVIDENCE_MAX_AGE_DAYS, NEWS_MAX_AGE_DAYS, dedupe_articles, normalize_title, published_utc
+import sec_release
 
 # AWS clients
 s3_client = boto3.client("s3")
@@ -241,6 +242,94 @@ def load_latest_signals(table, symbols: list[str]) -> dict[str, dict]:
             "prior_guidance": json.loads(json.dumps(prior_guidance, default=_decimal_number)) if prior_guidance else None,
         }
     return signals
+
+
+# SEC earnings releases: fetched only for stocks whose guidance for the event can still be extracted
+# (Step 6 extracts an event at most twice). 3 SEC requests per stock plus one ticker list.
+RELEASE_MAX_STOCKS = 15
+RELEASE_MIN_REMAINING_MS = 120_000
+CONSENSUS_LOOKBACK_DAYS = 10
+
+
+def _sec_get(url: str):
+    """Body of an SEC URL as text, or None. Paced under SEC's 10 requests/second; large exhibits are cut."""
+    import requests
+    try:
+        resp = requests.get(url, headers=sec_release.SEC_HEADERS, timeout=20, stream=True)
+        if resp.status_code != 200:
+            print(f"    SEC {resp.status_code}: {url}")
+            return None
+        body = resp.raw.read(sec_release.MAX_EXHIBIT_BYTES, decode_content=True)
+        return body.decode(resp.encoding or "utf-8", errors="replace")
+    except Exception as e:
+        print(f"    Warning: SEC request failed {url}: {type(e).__name__}: {e}")
+        return None
+    finally:
+        time.sleep(0.15)
+
+
+def load_consensus_before(table, symbol: str, event_date: str):
+    """The analyst-estimate snapshot (SCORE#{date}.estimates) of the newest day BEFORE the event, within
+    CONSENSUS_LOOKBACK_DAYS, as {"as_of", ...estimate fields}; None if there is none. A snapshot of the
+    event day itself may already reflect the release, so it is never used."""
+    from boto3.dynamodb.conditions import Key
+    try:
+        day = date.fromisoformat(event_date)
+        resp = table.query(
+            KeyConditionExpression=Key("PK").eq(f"STOCK#{symbol}") & Key("SK").between(
+                f"SCORE#{(day - timedelta(days=CONSENSUS_LOOKBACK_DAYS)).isoformat()}",
+                f"SCORE#{(day - timedelta(days=1)).isoformat()}"),
+            ProjectionExpression="SK, estimates", ScanIndexForward=False)
+    except Exception as e:
+        print(f"  Warning: could not read consensus snapshots for {symbol}: {e}")
+        return None
+    for item in resp.get("Items", []):
+        estimates = item.get("estimates")
+        if estimates:
+            return {"as_of": item["SK"][len("SCORE#"):], **json.loads(json.dumps(estimates, default=_decimal_number))}
+    return None
+
+
+def load_release_inputs(table, events: dict, signals: dict, get=None) -> dict:
+    """
+    {symbol: {"earnings_release": ..., "consensus_before": ...}} for stocks with an earnings event whose
+    guidance can still be extracted (no extraction for the event yet, or one). Newest events first,
+    at most RELEASE_MAX_STOCKS. Missing pieces are left out; a failure never stops the step.
+    """
+    get = get or _sec_get
+    wanted = []
+    for sym, event in events.items():
+        if not event:
+            continue
+        prior = signals.get(sym, {}).get("prior_guidance") or {}
+        if prior.get("event_key") == f"{sym}:{event['event_date']}" and (prior.get("extraction_count") or 1) >= 2:
+            continue
+        wanted.append((event["event_date"], sym))
+    wanted = [sym for _d, sym in sorted(wanted, reverse=True)[:RELEASE_MAX_STOCKS]]
+    if not wanted:
+        return {}
+    ciks = {}
+    try:
+        ciks = sec_release.ticker_ciks(json.loads(get(sec_release.TICKERS_URL) or "{}"))
+    except ValueError:
+        print("  Warning: SEC ticker list unreadable; no earnings releases this run")
+    out = {}
+    for sym in wanted:
+        inputs = {}
+        cik = ciks.get(sym)
+        if cik:
+            release = sec_release.fetch_earnings_release(cik, events[sym]["event_date"], get)
+            if release:
+                inputs["earnings_release"] = release
+        if table is not None:
+            consensus = load_consensus_before(table, sym, events[sym]["event_date"])
+            if consensus:
+                inputs["consensus_before"] = consensus
+        if inputs:
+            out[sym] = inputs
+    print(f"  Earnings inputs: {len(wanted)} events, {sum('earnings_release' in v for v in out.values())} SEC releases, "
+          f"{sum('consensus_before' in v for v in out.values())} pre-release consensus snapshots")
+    return out
 
 
 def _now_utc() -> datetime:
@@ -517,6 +606,11 @@ def handler(event, context):
         print(f"    {sym}: TickerTick {len(tt_articles)} stories, {n_recent} about the company, "
               f"{n_usable} usable")
     print(f"  TickerTick calls: planned {len(selected)} stocks, made {calls_made} calls")
+    release_inputs = {}
+    if _remaining_ms(context) >= RELEASE_MIN_REMAINING_MS:
+        release_inputs = load_release_inputs(table, events, signals)
+    else:
+        print("  Lambda time nearly out, skipping SEC earnings releases")
     # Build output. The published_at filter runs here, for FMP and TickerTick articles alike and
     # before sentiment: undated and older-than-window articles never leave this step.
     dropped = {"stale": 0, "undated": 0, "evidence_only": 0}
@@ -547,6 +641,7 @@ def handler(event, context):
         }
         if event:
             stock_out["earnings_event"] = {**event, "event_key": f"{symbol}:{event['event_date']}"}
+            stock_out.update(release_inputs.get(symbol, {}))
         divergence = signals.get(symbol, {}).get("news_price_divergence")
         if divergence:
             stock_out["news_price_divergence"] = divergence

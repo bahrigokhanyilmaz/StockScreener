@@ -162,15 +162,8 @@ def test_freshness_vendored_copies_identical():
 
 
 # ---------- Step 1: EDGAR period end ----------
-def _fund(symbol, **kw):
-    return SimpleNamespace(symbol=symbol, period_end=None, **kw)
-
-
-def _prov(latest_ends, mapping):
-    prov = ep.EdgarProvider()
-    prov._ticker_to_cik = mapping
-    prov._latest_ends = latest_ends
-    return prov
+def _fund(symbol, period_end):
+    return SimpleNamespace(symbol=symbol, period_end=period_end)
 
 
 @pytest.fixture
@@ -188,26 +181,32 @@ def test_step1_stock_has_a_period_end_field():
 @pytest.mark.regression
 def test_step1_excludes_fundamentals_whose_period_ended_more_than_180_days_ago(frozen_edgar):
     # Base logic: only the companyfacts backfill had a recency check; frame-built stocks had none and no date.
-    prov = _prov({1: d(179), 2: d(181), 3: None}, {"OK": 1, "OLD": 2, "NONE": 3})
-    kept = prov._apply_period_end([_fund("OK"), _fund("OLD"), _fund("NONE")])
+    prov = ep.EdgarProvider()
+    kept = prov._apply_period_end([_fund("OK", d(179)), _fund("OLD", d(181)), _fund("NONE", None)])
     assert [s.symbol for s in kept] == ["OK"]
     assert kept[0].period_end == d(179)
     assert prov.stale_excluded == {"too_old": 1, "no_period_end": 1}
 
 
 @pytest.mark.regression
-def test_step1_companyfacts_recovered_stock_is_dated_by_its_latest_filing(frozen_edgar, requests_mock):
-    from test_edgar_ttm import _e, _stock
-    facts = {"facts": {"us-gaap": {
-        "NetIncomeLoss": {"units": {"USD": [_e("10-Q", "2026-01-01", "2026-09-30", 63)]}},
-        "CommonStockSharesOutstanding": {"units": {"shares": [{"end": "2026-09-30", "val": 100}]}}}}}
-    prov = _prov({}, {"LEV": 11})
-    requests_mock.get(re.compile(r"https://data.sec.gov/api/xbrl/companyfacts/CIK\d+\.json"), json=facts)
-    stock = _stock("LEV", 0.5)
-    stock.eps = None
-    stock.period_end = None
-    prov._backfill_missing_from_companyfacts([stock])
-    assert stock.period_end == "2026-09-30"
+def test_step1_stock_is_dated_by_its_latest_filing_and_old_filers_are_dropped(frozen_edgar, monkeypatch, requests_mock):
+    from test_edgar_ttm import _e
+    monkeypatch.setattr(ep, "MIN_SHARES", 1)
+    def facts(end, start, prior_start, prior_end, annual_start, annual_end):
+        return {"facts": {"us-gaap": {
+            "NetIncomeLoss": {"units": {"USD": [_e("10-Q", start, end, 63), _e("10-Q", prior_start, prior_end, 60),
+                                                _e("10-K", annual_start, annual_end, 100)]}},
+            "CommonStockSharesOutstanding": {"units": {"shares": [{"end": end, "val": 100, "form": "10-Q"}]}}}}}
+    prov = ep.EdgarProvider()
+    prov._ticker_to_cik = {"NEW": 11, "OLD": 12}
+    monkeypatch.setattr(prov, "_load_ticker_mapping", lambda: None)
+    requests_mock.get(re.compile(r".*/CIK0000000011\.json"),
+                      json=facts("2026-09-30", "2026-01-01", "2025-01-01", "2025-09-30", "2025-01-01", "2025-12-31"))
+    requests_mock.get(re.compile(r".*/CIK0000000012\.json"),       # latest quarter 2026-03-31: 236 days old
+                      json=facts("2026-03-31", "2026-01-01", "2025-01-01", "2025-03-31", "2025-01-01", "2025-12-31"))
+    kept = prov.get_fundamentals_batch(["NEW", "OLD"])
+    assert [(s.symbol, s.period_end) for s in kept] == [("NEW", "2026-09-30")]
+    assert prov.stale_excluded == {"too_old": 1, "no_period_end": 0}
 
 
 # ---------- Step 3: prices, FMP as-of stamps, industry P/E ----------

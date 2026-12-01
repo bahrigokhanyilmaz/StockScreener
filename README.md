@@ -9,7 +9,7 @@ A value stock screening application that combines fundamental financial analysis
 3. **Fetches news** — Recent articles from ~10,000 sources per passing stock (TickerTick)
 4. **Analyzes sentiment** — Claude AI (Bedrock Haiku 4.5) scores each article and detects risk flags. Only dated articles at most 14 days old are fetched into the score; with none, sentiment is neutral (0) with no confidence, and the UI shows each article's age. Recent articles weigh more (4-day half-life), repeated coverage of one event counts once, and company press releases weigh half
    A price-vs-news flag warns when positive sentiment meets a sharp 3-day drop (advisory only)
-   After earnings, one Claude call reads the transcript or release and extracts the guidance (vs prior, vs consensus, margin, demand, pull-forward); a negative reading lowers the score by up to 15 points, fading over 30 days
+   After earnings, one Claude call reads the company's SEC 8-K earnings release (fixed text), the analyst consensus we recorded before the release, analyst snippets and the transcript, and extracts the guidance (vs prior, vs consensus, margin, demand, pull-forward); a negative reading lowers the score by up to 15 points, fading over 30 days
    Analyst downgrades, price-target cuts and falling EPS estimates in the last 30 days also adjust the score (see below)
 5. **Calculates investability** — Combines fundamental quality (60%), sentiment (25%) and competition (15%) into a 0-100 score, less risk-flag, earnings-guidance, analyst-action and EPS-revision adjustments
 6. **Shows company profiles** — Business descriptions, logos and industry from FMP; the panel shows the valuation price and its date, the newest grade per firm, price targets and EPS revisions
@@ -21,7 +21,7 @@ AWS serverless — runs daily Mon-Fri at 5 PM ET (DST-aware, after the 4 PM clos
 
 ```
 EventBridge Scheduler (Mon-Fri 5PM America/New_York) → Step Functions (8-step pipeline)
-  Step 1: EDGAR Bulk Fundamentals (4,246 stocks with data on 2026-11-20; every TTM ends at the company's latest reported quarter)
+  Step 1: EDGAR fundamentals from each company's own filings (companyfacts; 4,389 stocks on 2026-12-01, 535 s; every TTM ends at the company's latest filed report)
   Step 2: Pre-Screen (D/E, QR, OpMargin, EPS Growth → a few hundred pass)
   Step 3: Polygon Bulk Prices (1 call) + price-dependent filter + FMP enrichment (6 calls/survivor, plus tracked stocks; 6 workers, 4 req/s, duration alarm at 800 s)
   Step 4: Full Screen (all hard filters, missing data = FAIL)
@@ -105,7 +105,7 @@ Based on value investing principles. All configurable via `shared/config/screene
 **No stale data**: every value carries an as-of date and has a maximum age: price, FMP ratios, profile, estimates, grades, targets and the industry P/E median 4 days; SEC financials 180 days after the quarter ended; guidance 30 days; industry HHI and averages 7 days; news 14 days. Older or undated values are cleared (None), the hard filters that need them fail (missing data = fail), and the dashboard shows the as-of date (Data as of block, price tooltip, Metrics Guide). `scripts/audit_data_integrity.py` flags any stored element past its limit. Values copied from the previous run (failed fetch, GRACE stocks) follow the same limits and keep their own date. Numbers and reasons: `.kiro/steering/architecture.md`, "Data Freshness: Market and Fundamental Data" and "Carried-Forward Values".
 **Free cash flow and missing data (round 4)**: EDGAR free cash flow = operating cash flow - capex, computed only when both exist (a capex the filings report as 0 is a real zero). A missing capex leaves it empty; before, it was treated as 0 and overstated FCF (1,147 of 4,317 stocks, 6 of 87 tracked stocks). It only picks which stocks get FMP calls in Step 3; the P/FCF filter uses FMP free cash flow per share.
 **Fundamental score is never carried (round 4)**: Step 4 scores every tracked stock (ACTIVE, GRACE, MANUAL) every run. If a screen input is missing or stale, the score is empty and the investability score is "not computable" (a dash with the reason in the table and the detail panel, a gap in the history chart, no alert), not an old number and not 0. Numbers and method: `.agents/tasks/round4-closeout/measurements.md`; open items and the rollout order (deploy, `scripts/backfill_guidance.py --apply`, Monday 17:00 ET run, then the audit): `.kiro/steering/architecture.md`, "Round 4 close-out".
-**TTM rule**: every trailing-12-month figure (net income, revenue, operating income, interest, capex, operating cash flow) must end at the company's latest reported quarter. It is the sum of four consecutive quarters, with Q4 derived as annual - Q1 - Q2 - Q3 when only Q4 is missing. Otherwise the company's own SEC filings (companyfacts) are used, and if that fails the field stays empty and the stock fails the filter that needs it. The old fallback (annual + latest-year Q1 - prior-year Q1) ended at Q1 and was stored as current for 3,746 net-income TTMs on 2026-11-22. Step 1 now takes 507 s (measured 2026-11-22), so its Lambda timeout is 15 minutes.
+**TTM rule**: every trailing-12-month figure (net income, revenue, operating income, interest, capex, operating cash flow) ends at the company's latest filed 10-Q/10-K and comes from its own SEC filings (companyfacts): the annual ending there, or annual + year-to-date - prior year-to-date as known when the annual was filed. If it cannot be formed the field stays empty and the stock fails the filter that needs it. The SEC bulk Frames API is no longer used (no filing dates, fiscal years filed under calendar years, mis-scaled annual rows such as RCMT's 16.3 billion for $16.3M). A restatement over 10% of the year (spin-off) leaves the TTM empty until a 10-K on the new basis. Revenue is the largest total-revenue line the company files (Revenues, bank net interest + noninterest income, REIT lease + contract revenue, fund investment income, ...); a part never stands in for the total. Whole-company per-share values (revenue, FCF) use all share classes. Known lag: between an earnings 8-K and the 10-Q, Step 1 is one quarter behind (SHOE, CNM on 2026-12-01). Details: `.kiro/steering/architecture.md`, Step 1.
 **News window**: only articles published in the last 14 days are scored (measured on the 2026-11-20 run: 78.0% of 724 articles kept, 3 of 83 stocks with no fresh article). Undated articles are not scored. With no fresh article, sentiment is 0.0 with confidence 0.0 (neutral), never an old positive score. Earnings releases and transcripts up to 30 days old are used only for guidance extraction. Risk flags expire 14 days after their newest article.
 **Audit checks**: `scripts/audit_data_integrity.py` includes `audit_freshness` (labels undated groups on pre-rollout rows `legacy_row_before_rollout`), `audit_fundamental_score` (a passing stock with no score, a carried score), `audit_industry_avg` and `audit_news` (stored element past its max age, element with no as-of date, stale price, article older than 14 days, undated article, sentiment without scored articles). Not yet run against the live table after this change: NOT CHECKED.
 **Data rules**: an estimate from fewer than 2 analysts is left empty (so the stock fails the hard filter), the price target is the mean of each firm's newest target in 90 days, and Step 7 recomputes every price-dependent metric on the newest final close before re-checking the P/E, PEG and P/FCF filters.
@@ -126,14 +126,14 @@ Based on value investing principles. All configurable via `shared/config/screene
 stock-screener/
 ├── lib/stock-screener-stack.ts        CDK infrastructure (all AWS resources)
 ├── lambdas/
-│   ├── fundamentals-fetcher/          Step 1: SEC EDGAR bulk fundamentals
+│   ├── fundamentals-fetcher/          Step 1: SEC EDGAR fundamentals (companyfacts)
 │   │   └── providers/
 │   │       ├── base.py                DataProvider ABC + StockFundamentals
-│   │       ├── edgar_provider.py      ACTIVE: EDGAR Frames API
+│   │       ├── edgar_provider.py      ACTIVE: EDGAR companyfacts (one request per company)
 │   │       └── fmp_provider.py        INACTIVE: retained for paid upgrade
 │   ├── stock-screener/                Steps 2 & 4: Value filter (pre-screen + full screen)
 │   ├── enrichment/                    Step 3: Polygon prices + FMP enrichment (parallel, rate-limited)
-│   ├── news-fetcher/                  Step 5: FMP + TickerTick news (company filter, call budget)
+│   ├── news-fetcher/                  Step 5: FMP + TickerTick news, SEC 8-K earnings releases (sec_release.py)
 │   ├── sentiment-analyzer/            Step 6: Bedrock/Claude sentiment
 │   ├── score-calculator/              Step 7: Valuation recompute + investability score + DynamoDB
 │   ├── alert-checker/                 Step 8: Threshold monitoring + SNS alerts

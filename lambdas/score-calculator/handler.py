@@ -382,7 +382,8 @@ CARRIED_LATEST_FIELDS = (
     "analyst_recommendation", "analyst_firm_count", "analyst_grades", "analyst_actions",
     "grades_unmapped", "analyst_target_price", "analyst_target_count", "analyst_targets",
     "analyst_target_changes", "target_price_upside", "screen_price", "screen_price_source",
-    "fcf_per_share_fmp", "revenue_per_share_fmp", "price_to_fcf", "price_to_sales",
+    "fcf_per_share_fmp", "revenue_per_share_fmp", "fcf_ttm_fmp", "revenue_ttm_fmp",
+    "price_to_fcf", "price_to_sales",
     "peg_ratio", "eps_growth_fy", "revenue_growth_fy", "growth_fy_period",
     "eps_growth_basis", "revenue_growth_basis", "pe_industry_median",
     "estimates", "shares_implied",
@@ -405,7 +406,8 @@ def _apply_legacy_renames(item: dict) -> None:
             del item[old]
 
 
-_VALUATION_INPUTS = ("eps_ttm", "eps_ntm", "fcf_per_share_fmp", "revenue_per_share_fmp")
+_VALUATION_INPUTS = ("eps_ttm", "eps_ntm", "fcf_per_share_fmp", "revenue_per_share_fmp", "fcf_ttm_fmp",
+                     "revenue_ttm_fmp")
 
 
 def recompute_valuation_fields(stock: dict) -> None:
@@ -1110,6 +1112,8 @@ def persist_to_dynamodb(scored_stocks: list, today: str):
                 "valuation_failed": stock.get("valuation_failed"),
                 "fcf_per_share_fmp": stock.get("fcf_per_share_fmp"),
                 "revenue_per_share_fmp": stock.get("revenue_per_share_fmp"),
+                "fcf_ttm_fmp": stock.get("fcf_ttm_fmp"),
+                "revenue_ttm_fmp": stock.get("revenue_ttm_fmp"),
                 "eps_growth_fy": stock.get("eps_growth_fy"),
                 "revenue_growth_fy": stock.get("revenue_growth_fy"),
                 "growth_fy_period": stock.get("growth_fy_period"),

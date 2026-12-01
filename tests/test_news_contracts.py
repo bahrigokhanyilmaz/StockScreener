@@ -305,41 +305,19 @@ def test_parse_guidance_response_accepts_the_recorded_reply():
     assert [a["firm"] for a in parsed["analyst_actions"]] == ["JPMorgan Chase & Co.", "Stifel Nicolaus"]
 
 
-# ---------- gap 21: EDGAR annual fallback validated by row end dates ----------
-
-INTU, HELIOS, ISRG = 896878, 1024795, 1035267
-
-
-def _edgar_provider(monkeypatch):
+# ---------- gap 21: an annual from another fiscal year is never combined with the latest quarter ----------
+@pytest.mark.regression
+def test_stale_annual_is_not_combined_with_the_latest_quarter():
+    """INTU (recorded 2026-12-01): fiscal year ends July, latest quarter ends 2026-10-31. The bulk
+    Frames API filed its FY2025 (ended 2025-07-31) under CY2025, and the old derivation could add it
+    to the latest quarter. From its own filings the TTM is FY2026 + Q1 FY2027 - Q1 FY2026."""
     sys.path.insert(0, os.path.join(LAMBDAS_DIR, "fundamentals-fetcher"))
     from providers import edgar_provider
-    prov = edgar_provider.EdgarProvider()
-    prov._latest_ends = {}
-    prov._latest_quarter = "CY2026Q3"
-    return prov
-
-
-def _frame(name):
-    f = _contract(f"edgar_frames_NetIncomeLoss_{name}_HLIO-INTU.json")
-    return {"data": f["rows"]}
-
-
-@pytest.mark.regression
-def test_stale_annual_row_is_rejected_by_its_end_date(monkeypatch, requests_mock):
-    """INTU's recorded CY2025 annual row is the fiscal year ended 2025-07-31; its latest quarter
-    ends 2026-10-31. The TTM derivation must not combine them (round 3 replaced max_gap_days by the
-    end-date chain in ttm_ending_at_latest)."""
-    prov = _edgar_provider(monkeypatch)
-    base = prov.EDGAR_BASE_URL
-    requests_mock.get(f"{base}/us-gaap/NetIncomeLoss/USD/CY2026Q3.json", json=_frame("CY2026Q3"))
-    requests_mock.get(f"{base}/us-gaap/NetIncomeLoss/USD/CY2025.json", json=_frame("CY2025"))
-    quarter = prov._frame_rows("NetIncomeLoss", "USD", "CY2026Q3")
-    annual = prov._frame_rows("NetIncomeLoss", "USD", "CY2025")
-    assert quarter[INTU][1] == "2026-10-31" and annual[INTU][1] == "2025-07-31"
-    from providers.edgar_provider import ttm_ending_at_latest
-    periods = [(2025, 4), (2026, 1), (2026, 2), (2026, 3)]
-    rows = {(2025, 1): (1, "2024-10-31"), (2025, 2): (1, "2025-01-31"), (2025, 3): (1, "2025-04-30"),
-            (2026, 1): (1, "2026-04-30"), (2026, 2): (1, "2026-07-31"), (2026, 3): quarter[INTU]}
-    value, source = ttm_ending_at_latest(periods, rows, annual[INTU], prov._latest_ends[INTU])
-    assert value is None and source == "misaligned"
-    assert annual[ISRG][1] == "2025-12-31"                      # calendar year: aligned
+    facts = _contract("edgar_companyfacts_INTU_trimmed.json")
+    assert edgar_provider.facts_latest_end(facts) == "2026-10-31"
+    ttm = edgar_provider.ttm_from_companyfacts(facts, "NetIncomeLoss", "USD", "2026-10-31")
+    assert ttm == 4_566_000_000 + 695_000_000 - 446_000_000
+    # Without FY2026 the only annual is FY2025, which does not end the day before the YTD: no TTM.
+    facts["facts"]["us-gaap"]["NetIncomeLoss"]["units"]["USD"] = [
+        u for u in facts["facts"]["us-gaap"]["NetIncomeLoss"]["units"]["USD"] if u["end"] != "2026-07-31"]
+    assert edgar_provider.ttm_from_companyfacts(facts, "NetIncomeLoss", "USD", "2026-10-31") is None

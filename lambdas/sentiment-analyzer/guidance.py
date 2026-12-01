@@ -4,8 +4,10 @@ Earnings guidance extraction (Layer 3), one Bedrock call per earnings event.
 HLIO fell 26% after Q3 earnings while every stored article was positive: the
 guide below consensus, margin down and pulled-forward demand only appeared in
 long texts (transcript, full release) that the per-article scorer never sees.
-This module reads the best long text plus analyst snippets once per event and
-returns a strict, evidence-gated signal. Step 7 turns it into a penalty.
+This module reads the company's SEC earnings release (fixed text, when Step 5 found it),
+the analyst consensus recorded before the release (fixed, when a snapshot exists), the
+analyst snippets and the best long text once per event, and returns a strict,
+evidence-gated signal. Step 7 turns it into a penalty.
 
 Pure helpers except extract_guidance, which takes the Bedrock client as an argument.
 """
@@ -20,7 +22,7 @@ from market_time import new_york_date
 from news_text import published_utc
 
 GUIDANCE_MAX_CALLS = 12          # peak seen: 9 new earnings events in one day
-MAX_INPUT_CHARS = 16_000         # ~4-5k tokens: 10,000-char transcript + 8 snippets x 500 + slack
+MAX_INPUT_CHARS = 16_000         # ~4-5k tokens: 10,000-char transcript or 8,500-char release + 8 snippets x 500 + slack
 SNIPPET_CHARS = 500
 MAX_SNIPPETS = 8
 MAX_OUTPUT_TOKENS = 700
@@ -94,6 +96,8 @@ Extract what the text says about the company's outlook. Return ONLY valid JSON (
 
 Rules:
 - Use "not_stated" rather than guessing. Judge guidance versus consensus or versus prior guidance ONLY if the text itself states the consensus or the prior figure; never use your own memory of consensus.
+- An ANALYST CONSENSUS BEFORE THE RELEASE block, when present, is the consensus recorded before the company reported. Compare guidance with it only for the same fiscal period (full-year guidance with the consensus for the fiscal year ending on the stated date), using the midpoint of a guidance range; a difference under 1% is in_line.
+- The SEC 8-K release, when present, is the company's own official text: use it for the guidance figures and the prior guidance it states.
 - guidance_vs_prior and guidance_vs_consensus describe FORWARD guidance, not the quarter just reported. A beat on reported results says nothing about the outlook.
 - one_time_or_pull_forward_flag is true only if the text says demand was pulled forward or the results include one-time items.
 - List a field in evidence_fields_present only when the text states it. Fields not listed are discarded.
@@ -193,35 +197,90 @@ def _stamp(article: dict) -> str:
     return dt.strftime("%Y-%m-%d") if dt else "undated"
 
 
-def build_guidance_input(articles: list, max_chars: int = MAX_INPUT_CHARS) -> tuple:
+def _money(value) -> str:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return ""
+    return f"${v / 1e9:,.2f} billion" if abs(v) >= 1e9 else f"${v / 1e6:,.1f} million"
+
+
+def consensus_block(consensus: dict) -> str:
+    """The pre-release consensus snapshot as text, or "" when it has no usable figure."""
+    if not consensus:
+        return ""
+    lines = []
+    fy1_end = consensus.get("eps_fy1_period_end")
+    if fy1_end and (consensus.get("revenue_fy1") or consensus.get("eps_fy1")):
+        parts = []
+        if consensus.get("revenue_fy1"):
+            parts.append(f"revenue {_money(consensus['revenue_fy1'])}")
+        if consensus.get("eps_fy1"):
+            parts.append(f"EPS ${float(consensus['eps_fy1']):.2f}")
+        n = consensus.get("eps_fy1_analysts")
+        lines.append(f"- fiscal year ending {fy1_end}: {', '.join(parts)}" + (f" ({n} analysts)" if n else ""))
+    if consensus.get("eps_fy2_period_end") and consensus.get("eps_fy2"):
+        lines.append(f"- fiscal year ending {consensus['eps_fy2_period_end']}: EPS ${float(consensus['eps_fy2']):.2f}")
+    if not lines:
+        return ""
+    return f"ANALYST CONSENSUS BEFORE THE RELEASE (FMP, recorded {consensus.get('as_of', '?')}):\n" + "\n".join(lines)
+
+
+def build_guidance_input(articles: list, release: dict = None, consensus: dict = None,
+                         max_chars: int = MAX_INPUT_CHARS) -> tuple:
     """
-    Assemble the extraction text: the longest earnings-titled description (transcript
-    or full release) first, then up to 8 analyst/guidance snippets cut to 500 chars,
-    hard-capped at max_chars. Returns (text, {"input_chars", "input_titles"});
-    text is "" when no article has a description.
+    Assemble the extraction text, hard-capped at max_chars. Returns (text, meta); text is "" when
+    there is neither a release nor an article with a description.
+    - With the SEC release (Step 5 `earnings_release`): the release is the PRIMARY SOURCE, then the
+      pre-release consensus block, then up to 8 analyst/guidance snippets (500 chars each), then the
+      longest earnings article (transcript) in the space left.
+    - Without it: the longest earnings-titled description first, then the consensus block and snippets.
+    meta: input_chars, input_titles, input_sha (fingerprint of the exact text), release_accession,
+    consensus_as_of.
     """
     primary_pool = [a for a in articles if _description(a) and _PRIMARY_TITLE.search(a.get("title") or "")]
-    primary = max(primary_pool, key=lambda a: len(_description(a)), default=None)
+    longest = max(primary_pool, key=lambda a: len(_description(a)), default=None)
+    release_text = (release or {}).get("text") or ""
     snippets = [a for a in articles
-                if a is not primary and _description(a) and _SNIPPET_TITLE.search(a.get("title") or "")]
+                if a is not longest and _description(a) and _SNIPPET_TITLE.search(a.get("title") or "")]
 
     parts, titles = [], []
-    if primary is not None:
-        parts.append(f"PRIMARY SOURCE: {primary.get('title', '')} ({primary.get('source', '')}, "
-                     f"{_stamp(primary)})\n{_description(primary)}")
-        titles.append(primary.get("title", ""))
+    if release_text:
+        parts.append(f"PRIMARY SOURCE: SEC 8-K earnings release (Item 2.02, Exhibit 99), filed "
+                     f"{release.get('filed', '?')}\n{release_text}")
+        titles.append(f"SEC 8-K earnings release {release.get('filed', '')}".strip())
+    elif longest is not None:
+        parts.append(f"PRIMARY SOURCE: {longest.get('title', '')} ({longest.get('source', '')}, "
+                     f"{_stamp(longest)})\n{_description(longest)}")
+        titles.append(longest.get("title", ""))
+    block = consensus_block(consensus) if (parts or snippets) else ""
+    if block:
+        parts.append(block)
     if snippets:
         parts.append("OTHER COVERAGE:")
     for a in snippets[:MAX_SNIPPETS]:
         parts.append(f"- {a.get('title', '')} ({a.get('source', '')}, {_stamp(a)}): "
                      f"{_description(a)[:SNIPPET_CHARS]}")
         titles.append(a.get("title", ""))
+    if release_text and longest is not None:
+        room = max_chars - len("\n\n".join(parts)) - 200
+        if room > 1_000:
+            parts.append(f"LONGER COVERAGE: {longest.get('title', '')} ({longest.get('source', '')}, "
+                         f"{_stamp(longest)})\n{_description(longest)[:room]}")
+            titles.append(longest.get("title", ""))
 
     text = "\n\n".join(parts)[:max_chars]
     # input_sha: fingerprint of the exact text the verdict came from, so any stored signal can be
     # traced (two runs that disagree on a stock can be checked for different input).
     return text, {"input_chars": len(text), "input_titles": titles[:5],
-                  "input_sha": hashlib.sha256(text.encode("utf-8")).hexdigest()[:16] if text else None}
+                  "input_sha": hashlib.sha256(text.encode("utf-8")).hexdigest()[:16] if text else None,
+                  "release_accession": (release or {}).get("accession") if release_text else None,
+                  "consensus_as_of": (consensus or {}).get("as_of") if block and text else None}
+
+
+def _inputs(stock: dict) -> tuple:
+    return build_guidance_input(stock.get("articles", []), stock.get("earnings_release"),
+                                stock.get("consensus_before"))
 
 
 def select_guidance_targets(stocks: list, max_calls: int = GUIDANCE_MAX_CALLS) -> tuple:
@@ -236,7 +295,7 @@ def select_guidance_targets(stocks: list, max_calls: int = GUIDANCE_MAX_CALLS) -
         event = stock.get("earnings_event")
         if not event:
             continue
-        _, meta = build_guidance_input(stock.get("articles", []))
+        _, meta = _inputs(stock)
         if not meta["input_chars"]:
             continue
         prior = stock.get("prior_guidance")
@@ -268,6 +327,8 @@ def build_guidance_signal(parsed: dict, event: dict, meta: dict, model_id: str,
         "input_chars": meta["input_chars"],
         "input_titles": meta["input_titles"],
         "input_sha": meta.get("input_sha"),
+        "release_accession": meta.get("release_accession"),
+        "consensus_as_of": meta.get("consensus_as_of"),
         "model": model_id,
     }
 
@@ -275,7 +336,7 @@ def build_guidance_signal(parsed: dict, event: dict, meta: dict, model_id: str,
 def extract_guidance(stock: dict, bedrock, model_id: str, now_utc: datetime):
     """One Bedrock call for one stock's earnings event. None when it fails (retried next run)."""
     symbol = stock.get("symbol", "?")
-    text, meta = build_guidance_input(stock.get("articles", []))
+    text, meta = _inputs(stock)
     if not text:
         return None
     event = stock["earnings_event"]

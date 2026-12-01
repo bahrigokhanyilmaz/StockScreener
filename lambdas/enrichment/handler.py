@@ -424,7 +424,8 @@ ENRICHED_LATEST_FIELDS = (
     "analyst_recommendation", "analyst_firm_count", "analyst_grades", "analyst_actions",
     "grades_unmapped", "analyst_target_price", "analyst_target_count", "analyst_targets",
     "analyst_target_changes", "target_price_upside", "screen_price", "screen_price_source",
-    "fcf_per_share_fmp", "revenue_per_share_fmp", "price_to_fcf", "price_to_sales",
+    "fcf_per_share_fmp", "revenue_per_share_fmp", "fcf_ttm_fmp", "revenue_ttm_fmp",
+    "price_to_fcf", "price_to_sales",
     "peg_ratio", "eps_growth_fy", "revenue_growth_fy", "growth_fy_period",
     "eps_growth_basis", "revenue_growth_basis", "pe_industry_median",
     "estimates", "shares_implied",
@@ -1013,6 +1014,13 @@ def enrich_with_fmp(stock: dict, ratios: dict, growth: dict,
     stock["eps_ttm"] = eps                                  # EDGAR TTM EPS, same basis as the industry median
     stock["fcf_per_share_fmp"] = _number(ratios.get("freeCashFlowPerShareTTM"))
     stock["revenue_per_share_fmp"] = _number(ratios.get("revenuePerShareTTM"))
+    # Whole-company totals from FMP's own ratios, which are market cap / FCF and market cap / revenue
+    # (FLOC: P/FCF 8.53 = $2.03B / $237M; price / FCF per share gives 4.07 because the per-share
+    # figure divides by the listed shares only). recompute_valuation re-prices them on one price.
+    p_cap = _number((profile or {}).get("marketCap"))
+    pfcf_fmp, ps_fmp = _number(ratios.get("priceToFreeCashFlowRatioTTM")), _number(ratios.get("priceToSalesRatioTTM"))
+    stock["fcf_ttm_fmp"] = round(p_cap / pfcf_fmp) if p_cap and p_cap > 0 and pfcf_fmp else None
+    stock["revenue_ttm_fmp"] = round(p_cap / ps_fmp) if p_cap and p_cap > 0 and ps_fmp and ps_fmp > 0 else None
     pe_fmp = ratios.get("priceToEarningsRatioTTM")
     stock["pe_ratio_fmp"] = round(pe_fmp, 2) if _positive(pe_fmp) else None   # display only
 

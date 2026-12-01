@@ -155,11 +155,21 @@ def _ratio(price, per_share):
     return round(p / d, 2) if p and p > 0 and d and d > 0 else None
 
 
+def _cap_ratio(price, shares, total):
+    """Market cap / a whole-company total (price x all shares / dollars), or None."""
+    p, n, t = _num(price), _num(shares), _num(total)
+    return round(p * n / t, 2) if p and p > 0 and n and n > 0 and t and t > 0 else None
+
+
 def recompute_valuation(inputs, price) -> dict:
     """
-    Price-dependent metrics from stored per-share inputs on one price.
-    inputs: eps_ttm, eps_ntm, est_lt_growth, fcf_per_share_fmp,
-    revenue_per_share_fmp, analyst_target_price. Missing/non-positive -> None.
+    Price-dependent metrics from stored inputs on one price.
+    inputs: eps_ttm, eps_ntm, est_lt_growth, fcf_ttm_fmp, revenue_ttm_fmp, shares_implied,
+    fcf_per_share_fmp, revenue_per_share_fmp, analyst_target_price. Missing/non-positive -> None.
+    P/FCF and P/S are market cap / the whole company's FCF or revenue (as FMP computes them). A
+    per-share division is only the fallback when a total is missing: FMP's per-share FCF and revenue
+    divide by the listed shares only, which halves P/FCF for a company whose founders hold a second,
+    unlisted share class (FLOC: price / FCF per share 4.07, market cap / FCF 8.53).
     target_price_upside is a fraction ((target - price) / price).
     """
     inputs = inputs or {}
@@ -171,8 +181,12 @@ def recompute_valuation(inputs, price) -> dict:
         "pe_ratio": _ratio(price, inputs.get("eps_ttm")),
         "forward_pe": forward_pe,
         "peg_ratio": forward_peg(forward_pe, _num(inputs.get("est_lt_growth"))),
-        "price_to_fcf": _ratio(price, inputs.get("fcf_per_share_fmp")),
-        "price_to_sales": _ratio(price, inputs.get("revenue_per_share_fmp")),
+        "price_to_fcf": (_cap_ratio(price, inputs.get("shares_implied"), inputs.get("fcf_ttm_fmp"))
+                         if _num(inputs.get("fcf_ttm_fmp")) is not None and _num(inputs.get("shares_implied"))
+                         else _ratio(price, inputs.get("fcf_per_share_fmp"))),
+        "price_to_sales": (_cap_ratio(price, inputs.get("shares_implied"), inputs.get("revenue_ttm_fmp"))
+                           if _num(inputs.get("revenue_ttm_fmp")) is not None and _num(inputs.get("shares_implied"))
+                           else _ratio(price, inputs.get("revenue_per_share_fmp"))),
         "target_price_upside": upside,
     }
 
