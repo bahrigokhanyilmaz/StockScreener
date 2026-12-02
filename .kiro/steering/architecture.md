@@ -245,7 +245,7 @@ Total: about 29 minutes per run (2026-11-20 output file times: Step 1 22:04:33 U
 | GET | /stocks/{ticker}/prices | 30-day OHLCV price bars (for sparkline + trend) |
 | GET | /stocks/{ticker}/news | Live news from TickerTick |
 | POST | /stocks/{ticker}/track | Mark a stock to track. Snapshots current closing price (mark_price) + mark_date |
-| DELETE | /stocks/{ticker}/track | Unmark a stock. Persists a TRACK_HIST# record with % change (mark → unmark) and returns it |
+| DELETE | /stocks/{ticker}/track | Unmark a stock. Persists a TRACK_HIST# record with % change (mark → unmark) and returns it. A stock that is not ACTIVE and not in the portfolio is removed with all its data except TRACK_HIST# (`removed_from_dashboard`); before, its LATEST row kept it on the dashboard and the next run revived it (RAMP, 2026-12-02) |
 | GET | /track-history | All closed manual-tracking stints with their % change (newest first) |
 | GET | /industries | Industry median benchmarks (from SEC SIC data) |
 | GET | /pipeline/status | Pipeline summary (active/grace counts) |

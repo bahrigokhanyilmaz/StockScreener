@@ -254,6 +254,7 @@ export interface UntrackResult {
   unmark_price?: number | null;
   unmark_date?: string | null;
   change_pct?: number | null;
+  removed_from_dashboard?: boolean;   // true when the stock was not ACTIVE and its data was removed
 }
 
 export async function trackStock(ticker: string): Promise<TrackResult> {

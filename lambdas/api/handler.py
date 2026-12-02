@@ -444,15 +444,45 @@ def untrack_stock(ticker: str):
     table.delete_item(
         Key={"PK": f"STOCK#{sym}", "SK": "TRACKING"}
     )
-
+    removed = _remove_if_not_active(table, sym)
     return response(200, {
-        "message": f"{sym} removed from tracking",
+        "message": f"{sym} removed from tracking" + (" and from the dashboard" if removed else ""),
+        "removed_from_dashboard": removed,
         "mark_price": float(mark_price) if mark_price is not None else None,
         "mark_date": mark_date,
         "unmark_price": unmark_price,
         "unmark_date": today,
         "change_pct": change_pct,
     })
+
+
+def _remove_if_not_active(table, sym: str) -> bool:
+    """
+    After an unmark: a stock that is not ACTIVE (it no longer passes the screen) and is not held in the
+    portfolio is removed with all its data except the closed-stint records (TRACK_HIST#). Otherwise its
+    LATEST row kept it on the dashboard, and the next run, which refreshes every GRACE stock, wrote a new
+    TRACKING row (RAMP, 2026-12-02). Same removal as the GRACE expiry, plus its score history, so a stock
+    that passes again later starts as NEW. Returns True when the stock was removed.
+    """
+    from boto3.dynamodb.conditions import Key
+    latest = table.get_item(Key={"PK": f"STOCK#{sym}", "SK": "LATEST"},
+                            ProjectionExpression="tracking_status").get("Item") or {}
+    if latest.get("tracking_status") == "ACTIVE":
+        return False
+    if table.get_item(Key={"PK": f"PORTFOLIO#{sym}", "SK": "SUMMARY"}).get("Item"):
+        return False
+    keys, kwargs = [], {"KeyConditionExpression": Key("PK").eq(f"STOCK#{sym}"), "ProjectionExpression": "PK, SK"}
+    while True:
+        page = table.query(**kwargs)
+        keys += [(i["PK"], i["SK"]) for i in page.get("Items", []) if not i["SK"].startswith("TRACK_HIST#")]
+        if "LastEvaluatedKey" not in page:
+            break
+        kwargs["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+    keys.append((f"PRICE_HISTORY#{sym}", "DAILY"))
+    with table.batch_writer() as batch:
+        for pk, sk in keys:
+            batch.delete_item(Key={"PK": pk, "SK": sk})
+    return True
 
 
 def _get_current_price(symbol: str):

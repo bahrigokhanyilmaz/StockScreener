@@ -45,7 +45,8 @@ function App() {
 
   // Mark / unmark a stock for price-change tracking. Mark snapshots today's
   // closing price; unmark persists the stint to tracking history and reports
-  // the final % change. The row stays on the dashboard either way.
+  // the final % change. A stock that is not ACTIVE is removed from the dashboard on unmark
+  // (the API deletes its data and reports removed_from_dashboard).
   async function handleToggleMark(ticker: string, isMarked: boolean) {
     try {
       if (isMarked) {
@@ -55,9 +56,11 @@ function App() {
           alert(`${ticker} unmarked. Change while tracked: ${sign}${res.change_pct.toFixed(2)}% ` +
                 `(${res.mark_date} → ${res.unmark_date})`);
         }
-        setAllStocks(prev => prev.map(s => s.symbol === ticker
-          ? { ...s, is_marked: false, mark_price: null, mark_date: null, mark_change_pct: null }
-          : s));
+        setAllStocks(prev => res.removed_from_dashboard
+          ? prev.filter(s => s.symbol !== ticker)
+          : prev.map(s => s.symbol === ticker
+            ? { ...s, is_marked: false, mark_price: null, mark_date: null, mark_change_pct: null }
+            : s));
         setTrackHistoryKey(k => k + 1);
       } else {
         const res = await trackStock(ticker);
