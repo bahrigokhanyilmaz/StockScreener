@@ -115,6 +115,7 @@ export class StockScreenerStack extends cdk.Stack {
       environment: {
         PROVIDER: 'edgar',
         RAW_DATA_BUCKET: rawDataBucket.bucketName,
+        POLYGON_API_KEY_PARAM: '/stock-screener/polygon-api-key',   // stock splits after the latest filing
       },
       description: 'Step 1: EDGAR companyfacts fundamentals for every listed US company',
     });
@@ -327,6 +328,18 @@ export class StockScreenerStack extends cdk.Stack {
     // PERMISSIONS
     // ==========================================
 
+    // Step 1: SSM read (Polygon key for the stock-split list)
+    fundamentalsFetcher.addToRolePolicy(new iam.PolicyStatement({
+      effect: iam.Effect.ALLOW,
+      actions: ['ssm:GetParameter'],
+      resources: [`arn:aws:ssm:${this.region}:${this.account}:parameter/stock-screener/polygon-api-key`],
+    }));
+    fundamentalsFetcher.addToRolePolicy(new iam.PolicyStatement({
+      effect: iam.Effect.ALLOW,
+      actions: ['kms:Decrypt'],
+      resources: ['*'],
+      conditions: { StringEquals: { 'kms:ViaService': `ssm.${this.region}.amazonaws.com` } },
+    }));
     // Step 0: SSM read (Polygon key for holiday calendar)
     marketGate.addToRolePolicy(new iam.PolicyStatement({
       effect: iam.Effect.ALLOW,

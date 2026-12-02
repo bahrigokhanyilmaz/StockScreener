@@ -40,7 +40,12 @@ def get_provider_config():
     kwargs = {}
 
     if provider_name == "edgar":
-        # No API key needed for EDGAR — it's free and public
+        # EDGAR needs no key. The Polygon key lists the stock splits executed after a company's
+        # latest filing (per-share values are adjusted for them).
+        param_name = os.environ.get("POLYGON_API_KEY_PARAM")
+        if param_name:
+            response = ssm_client.get_parameter(Name=param_name, WithDecryption=True)
+            kwargs["polygon_api_key"] = response["Parameter"]["Value"]
         min_market_cap = os.environ.get("MIN_MARKET_CAP")
         if min_market_cap:
             kwargs["min_market_cap"] = float(min_market_cap)

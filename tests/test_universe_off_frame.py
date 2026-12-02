@@ -666,3 +666,56 @@ def test_a_funds_minor_net_interest_line_is_not_its_revenue():
     bank = {"facts": {"us-gaap": {**_rev("InterestIncomeExpenseNet", 54, 50, 68),
                                   **_rev("InterestAndDividendIncomeOperating", 91.3, 85, 115)}}}
     assert ep.revenue_ttm(bank, "2026-09-30")[0] == 72             # FVCB-like lender: 59% spread
+
+
+# ---------- stock splits after the latest filing (SNDK 8-for-1 on 2026-11-20, recorded 2026-12-01) ----------
+SNDK_SPLIT = {"execution_date": "2026-11-20", "split_from": 1, "split_to": 8, "ticker": "SNDK"}
+
+
+@pytest.mark.unit
+def test_split_factor_counts_only_splits_after_the_filing_and_not_in_the_future():
+    assert ep.split_factor([SNDK_SPLIT], "2026-10-30", "2026-12-01") == 8
+    assert ep.split_factor([SNDK_SPLIT], "2026-11-25", "2026-12-01") is None      # filed after: already restated
+    assert ep.split_factor([SNDK_SPLIT], "2026-10-30", "2026-11-19") is None      # not executed yet
+    assert ep.split_factor([SNDK_SPLIT], None, "2026-12-01") is None
+    reverse = {"execution_date": "2026-11-10", "split_from": 10, "split_to": 1}
+    assert ep.split_factor([SNDK_SPLIT, reverse], "2026-10-30", "2026-12-01") == pytest.approx(0.8)
+
+
+@pytest.mark.unit
+def test_latest_filed_is_the_filing_date_of_the_latest_report():
+    f = {"facts": {"us-gaap": {"NetIncomeLoss": {"units": {"USD": [
+        {"form": "10-Q", "start": "2026-07-04", "end": "2026-10-02", "val": 1, "filed": "2026-10-30"},
+        {"form": "10-K", "start": "2025-06-28", "end": "2026-07-03", "val": 2, "filed": "2026-08-17"}]}}}}}
+    assert ep.facts_latest_filed(f, "2026-10-02") == "2026-10-30"
+
+
+@pytest.mark.regression
+def test_per_share_values_are_adjusted_for_a_split_after_the_filing(monkeypatch, requests_mock):
+    """SNDK: EPS $125.61 on the pre-split count (10-Q filed 2026-10-30); 8-for-1 on 2026-11-20. Base code
+    kept 125.61, so the P/E was 0.75 at $93.87 and the stock passed the screen on it."""
+    from providers.base import StockFundamentals
+    monkeypatch.setattr(ep, "_today", lambda: date(2026, 12, 1), raising=False)
+    monkeypatch.setattr(ep.time, "sleep", lambda s: None)
+    url = ep.POLYGON_SPLITS_URL
+    requests_mock.get(url, [{"json": {"results": [SNDK_SPLIT], "next_url": url + "?cursor=2"}},
+                            {"json": {"results": [{**SNDK_SPLIT, "ticker": "OTHER"}]}}])
+    prov = ep.EdgarProvider(polygon_api_key="k")
+    sndk = StockFundamentals(symbol="SNDK", eps=125.61, revenue_per_share=201.19, fcf_per_share=60.0,
+                             period_end="2026-10-02", period_filed="2026-10-30")
+    other = StockFundamentals(symbol="AAA", eps=2.0, period_end="2026-09-30", period_filed="2026-11-05")
+    prov._apply_splits([sndk, other])
+    assert sndk.eps == pytest.approx(15.70, abs=0.01) and sndk.split_factor == 8
+    assert sndk.revenue_per_share == pytest.approx(25.15, abs=0.01) and sndk.fcf_per_share == 7.5
+    assert other.eps == 2.0 and other.split_factor is None
+    assert prov.split_stats == {"checked": True, "splits_listed": 2, "adjusted": {"SNDK": 8}}
+    assert requests_mock.call_count == 2
+
+
+@pytest.mark.unit
+def test_an_unreadable_split_list_fails_the_run(monkeypatch, requests_mock):
+    monkeypatch.setattr(ep.time, "sleep", lambda s: None)
+    requests_mock.get(ep.POLYGON_SPLITS_URL, status_code=503)
+    with pytest.raises(ep.ProviderError):
+        ep.EdgarProvider(polygon_api_key="k")._apply_splits([])
+    assert requests_mock.call_count == ep.EdgarProvider.SPLITS_ATTEMPTS

@@ -111,6 +111,8 @@ class StockFundamentals:
 
     # === As-of date ===
     period_end: Optional[str] = None  # End date of the company's latest reported quarter (the TTM and balance sheet end here)
+    period_filed: Optional[str] = None  # Filing date of that report (per-share values are on the share count of this date)
+    split_factor: Optional[float] = None  # Stock splits executed after period_filed (new shares per old share); per-share values divided by it
 
     def to_dict(self) -> dict:
         """Convert to dictionary for JSON serialization."""

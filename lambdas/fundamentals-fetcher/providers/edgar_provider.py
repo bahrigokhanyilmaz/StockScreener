@@ -181,6 +181,47 @@ def restated_after(entry: dict, annual: dict) -> bool:
     return material and entry.get("filed", "") > annual.get("filed", "")
 
 
+def facts_latest_filed(facts: dict, latest_end: str):
+    """Filing date of the report that holds `latest_end` (the earliest periodic filing reporting a period
+    that ends there), or None."""
+    filed = [u.get("filed") for tag in FACTS_PERIOD_TAGS for u in _facts_entries(facts, tag)
+             if u["form"] in PERIODIC_FORMS and u["end"] == latest_end and u.get("filed")]
+    return min(filed) if filed else None
+
+
+# Stock splits. A company restates its per-share figures and share counts for a split that happens
+# before its report is filed; a split executed AFTER the filing leaves every EDGAR per-share value on
+# the old share count until the next report (SNDK 8-for-1 on 2026-11-20, 10-Q filed 2026-10-30: EPS
+# $125.61 per old share, P/E 0.75 at $93.87; per new share $15.70, P/E 5.98).
+POLYGON_SPLITS_URL = "https://api.polygon.io/v3/reference/splits"
+SPLIT_PER_SHARE_FIELDS = ("eps", "revenue_per_share", "fcf_per_share")
+
+
+def split_factor(splits: list, filed: str, today: str):
+    """Product of split_to / split_from over the splits executed after `filed` and on or before `today`,
+    or None when there is none (or the filing date is unknown)."""
+    if not filed:
+        return None
+    factor = 1.0
+    for sp in splits:
+        day = sp.get("execution_date") or ""
+        frm, to = sp.get("split_from"), sp.get("split_to")
+        if filed < day <= today and frm and to and frm > 0 and to > 0:
+            factor *= to / frm
+    return factor if abs(factor - 1.0) > 1e-9 else None
+
+
+def apply_split(stock, factor) -> None:
+    """Divide the EDGAR per-share values by `factor` and record it (split_factor)."""
+    if not factor:
+        return
+    for name in SPLIT_PER_SHARE_FIELDS:
+        value = getattr(stock, name, None)
+        if value is not None:
+            setattr(stock, name, value / factor)
+    stock.split_factor = factor
+
+
 def facts_latest_end(facts: dict):
     """Newest period end the company reported in a periodic report (income and cash-flow tags), or None."""
     ends = [u["end"] for tag in FACTS_PERIOD_TAGS for u in _facts_entries(facts, tag) if u["form"] in PERIODIC_FORMS]
@@ -520,7 +561,8 @@ class EdgarProvider(DataProvider):
         "Accept-Encoding": "gzip, deflate",
     }
 
-    def __init__(self, fiscal_year: int = 2025, min_market_cap: float = 300_000_000, **kwargs):
+    def __init__(self, fiscal_year: int = 2025, min_market_cap: float = 300_000_000,
+                 polygon_api_key: str = None, **kwargs):
         """
         Initialize the EDGAR provider.
 
@@ -535,6 +577,8 @@ class EdgarProvider(DataProvider):
         self._cik_to_company: dict[int, str] = {}
         self.stale_excluded: dict = {}            # reason -> count of stocks dropped for an old or missing period end
         self.build_stats: dict = {}               # companies by build outcome (see _build_from_companyfacts)
+        self._polygon_api_key = polygon_api_key
+        self.split_stats: dict = {}               # splits listed / stocks adjusted (see _apply_splits)
         self._rate_lock = threading.Lock()
         self._request_times: list = []
         self.companyfacts_failures = 0             # companyfacts requests that failed after all retries
@@ -673,7 +717,7 @@ class EdgarProvider(DataProvider):
                                 f"(floor {self.MIN_BUILT_SHARE:.0%}); companyfacts failures: {self.companyfacts_failures}")
         # Fundamentals older than EDGAR_MAX_AGE_DAYS (or undated) are not passed on as current.
         results = self._apply_period_end(results)
-
+        self._apply_splits(results)
         # Coverage report: log how many stocks have data for each key metric
         total = len(results)
         if total > 0:
@@ -771,6 +815,7 @@ class EdgarProvider(DataProvider):
             if stock is None:
                 return "no_core_values", None
             stock.period_end = latest_end
+            stock.period_filed = facts_latest_filed(facts, latest_end)
             return "built", stock
 
         built = []
@@ -919,9 +964,56 @@ class EdgarProvider(DataProvider):
     # override passed to the handler; the single-stock get_fundamentals has no floor.
     MIN_BUILT_SHARE = 0.85
 
+    SPLITS_ATTEMPTS = 3
+    SPLITS_PAGE_PAUSE_S = 13          # Polygon free tier: 5 requests per minute
+
+    def _fetch_splits(self, since: str) -> list:
+        """Every split Polygon lists with an execution date on or after `since` (all pages). Raises
+        ProviderError when a page cannot be read: a run never passes on unadjusted per-share values."""
+        url, params, out = POLYGON_SPLITS_URL, {"execution_date.gte": since, "limit": 1000}, []
+        while url:
+            for attempt in range(self.SPLITS_ATTEMPTS):
+                try:
+                    resp = http_requests.get(url, params={**params, "apiKey": self._polygon_api_key}, timeout=30)
+                    if resp.status_code == 200:
+                        break
+                    reason = f"HTTP {resp.status_code}"
+                except Exception as e:
+                    reason = type(e).__name__
+                time.sleep(self.SPLITS_PAGE_PAUSE_S)
+            else:
+                raise ProviderError(f"Polygon splits list unreadable ({reason})")
+            data = resp.json()
+            out += data.get("results") or []
+            url, params = data.get("next_url"), {}
+            if url:
+                time.sleep(self.SPLITS_PAGE_PAUSE_S)
+        return out
+
+    def _apply_splits(self, results: list) -> None:
+        """Adjust per-share values for splits executed after each company's latest filing (see split_factor)."""
+        if not self._polygon_api_key:
+            print("  WARN no Polygon key: per-share values not checked for stock splits")
+            self.split_stats = {"checked": False}
+            return
+        today = _today()
+        splits = self._fetch_splits(date.fromordinal(today.toordinal() - EDGAR_MAX_AGE_DAYS).isoformat())
+        by_ticker = {}
+        for sp in splits:
+            by_ticker.setdefault(sp.get("ticker"), []).append(sp)
+        adjusted = {}
+        for stock in results:
+            factor = split_factor(by_ticker.get(stock.symbol, []), stock.period_filed, today.isoformat())
+            if factor:
+                apply_split(stock, factor)
+                adjusted[stock.symbol] = round(factor, 6)
+        self.split_stats = {"checked": True, "splits_listed": len(splits), "adjusted": adjusted}
+        print(f"  Splits: {len(splits)} listed since {EDGAR_MAX_AGE_DAYS} days ago; per-share values adjusted for "
+              f"{len(adjusted)} stocks {adjusted}")
+
     def run_stats(self) -> dict:
         """Counts for the Step 1 metadata: how each company was built and what was dropped."""
-        return {"build": self.build_stats, "stale_excluded": self.stale_excluded,
+        return {"build": self.build_stats, "stale_excluded": self.stale_excluded, "splits": self.split_stats,
                 "companyfacts_failures": self.companyfacts_failures,
                 "companyfacts_attempts": self.companyfacts_attempts,
                 "companyfacts_failure_reasons": self.companyfacts_failure_reasons}
