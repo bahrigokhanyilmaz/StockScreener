@@ -376,7 +376,8 @@ def audit_fundamental_score(latest_items):
 
 
 def audit_industry_avg(items, today=None):
-    """INDUSTRY_AVG items whose `last_updated` is missing or older than INDUSTRY_AVG_MAX_AGE_DAYS (7)."""
+    """INDUSTRY_AVG items whose data is undated or older than INDUSTRY_AVG_MAX_AGE_DAYS (7): `last_updated`,
+    or `pe_updated` for a row that holds only the P/E median (freshness.industry_avg_stale)."""
     today = today or datetime.now(timezone.utc).date()
     return [{"severity": "MED", "symbol": f"INDUSTRY_AVG#{i.get('industry') or i.get('PK', '')}",
              "message": f"industry averages last_updated {i.get('last_updated')} is missing or older than 7 days"}
@@ -432,7 +433,7 @@ def main():
     issues += audit_freshness(latest)
     issues += audit_fundamental_score(latest)
     issues += audit_industry_avg(_scan(table, FilterExpression=Attr("PK").begins_with("INDUSTRY_AVG#"),
-                                       ProjectionExpression="PK, industry, last_updated"))
+                                       ProjectionExpression="PK, industry, last_updated, pe_updated, sample_size, debt_to_equity"))
     orphans = find_orphans(table)
 
     if as_json:

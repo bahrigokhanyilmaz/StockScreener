@@ -152,6 +152,12 @@ def test_industry_avg_item_age():
     assert fr.industry_avg_stale({"last_updated": "2026-11-15T22:00:00+00:00"}, TODAY) is False
     assert fr.industry_avg_stale({"last_updated": "2026-11-14T22:00:00+00:00"}, TODAY) is True
     assert fr.industry_avg_stale({}, TODAY) is True
+    # P/E-only row (no Step 2 medians): dated by pe_updated (2026-12-02: NWPX, VVX, NTB showed STALE)
+    assert fr.industry_avg_stale({"pe_median": 14.2, "pe_updated": "2026-11-20"}, TODAY) is False
+    assert fr.industry_avg_stale({"pe_median": 14.2, "pe_updated": "2026-11-10"}, TODAY) is True
+    # a row with Step 2 medians is dated by last_updated even when its P/E is fresh
+    assert fr.industry_avg_stale({"debt_to_equity": 0.4, "last_updated": "2026-08-13T20:04:58+00:00",
+                                  "pe_updated": "2026-11-20"}, TODAY) is True
 
 
 @pytest.mark.unit

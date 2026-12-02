@@ -247,6 +247,16 @@ def apply_stale_gate(item, today, elements=GATED):
     return report
 
 
+INDUSTRY_MEDIAN_FIELDS = ("debt_to_equity", "quick_ratio", "operating_margin", "revenue_growth_yoy", "sample_size")
+
+
 def industry_avg_stale(item, today):
-    """True when an INDUSTRY_AVG item has no `last_updated` or it is older than INDUSTRY_AVG_MAX_AGE_DAYS."""
-    return not is_fresh(item.get("last_updated"), INDUSTRY_AVG_MAX_AGE_DAYS, today)
+    """
+    True when an INDUSTRY_AVG item's data is older than INDUSTRY_AVG_MAX_AGE_DAYS or undated. The date is
+    `last_updated` (Step 2 medians). An item with no Step 2 medians holds only Step 3's P/E median (an
+    industry with under 5 companies for the Step 2 metrics: 58 of 245 on 2026-12-02) and is dated by
+    `pe_updated`; judging it by the missing `last_updated` labelled a current P/E median stale.
+    """
+    has_medians = item.get("last_updated") is not None or any(item.get(f) is not None for f in INDUSTRY_MEDIAN_FIELDS)
+    as_of = item.get("last_updated") if has_medians else item.get("pe_updated")
+    return not is_fresh(as_of, INDUSTRY_AVG_MAX_AGE_DAYS, today)
