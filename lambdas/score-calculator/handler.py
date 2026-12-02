@@ -901,16 +901,16 @@ def _from_decimal(obj):
 
 def attach_news_price_divergence(scored_stocks: list, table) -> None:
     """
-    Set stock["news_price_divergence"] for stocks whose news is positive while the
-    stored final bars show a sharp drop (see price_signals). Reads the bars back
+    Set stock["news_price_divergence"] for stocks whose news published during a sharp drop
+    in the stored final bars was positive (see price_signals). Reads the bars back
     from PRICE_HISTORY# so the flag reflects what was durably stored. Advisory only.
     A stock that is not flagged gets no key, so the next LATEST write clears it.
     """
     for stock in scored_stocks:
         stock.pop("news_price_divergence", None)
         symbol = stock.get("symbol")
-        score = (stock.get("sentiment") or {}).get("sentiment_score")
-        if not symbol or score is None:
+        articles = stock.get("articles") or []
+        if not symbol or not articles:
             continue
         try:
             item = table.get_item(
@@ -920,7 +920,7 @@ def attach_news_price_divergence(scored_stocks: list, table) -> None:
         except Exception as e:
             print(f"    {symbol}: WARN could not read bars for divergence ({type(e).__name__})")
             continue
-        flag = news_price_divergence(_from_decimal(item.get("bars") or []), score)
+        flag = news_price_divergence(_from_decimal(item.get("bars") or []), articles)
         if flag:
             stock["news_price_divergence"] = flag
 

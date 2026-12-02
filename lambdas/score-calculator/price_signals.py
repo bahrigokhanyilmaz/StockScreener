@@ -1,14 +1,17 @@
 """
 Price-vs-news divergence (advisory, never gates the screen).
 
-Flags a stock whose news sentiment is clearly positive while its price has just
-dropped sharply. Computed from the stored FINAL daily bars only.
+Flags a stock whose news was clearly positive while its price dropped sharply. The news is
+judged only from articles published during the drop (from the close the drop is measured from
+to the close it ends on): SNDK on 2026-12-01 was flagged for a Nov 19-24 drop on the strength of
+articles from Nov 27-Dec 1, written after the stock had recovered. With no article from the
+drop period there is no flag. Prices come from the stored FINAL daily bars only.
 
 Bars are ascending dicts: {"d": "YYYY-MM-DD", "c": close, "v": volume, ...}.
 Returns are fractions (-0.307 = -30.7%).
 """
 
-SENTIMENT_MIN = 0.3          # sentiment_score must be above this ("clearly positive")
+SENTIMENT_MIN = 0.3          # sentiment of the drop-period articles must be above this ("clearly positive")
 STRONG_RETURN_3D = -0.10     # 3-session return at or below this: strong tier
 MILD_RETURN_3D = -0.07       # at or below this AND volume_ratio >= MILD_VOLUME_RATIO: mild tier
 MILD_VOLUME_RATIO = 2.0
@@ -33,21 +36,42 @@ def _volume_ratio(bars: list, i: int):
     return max(window) / (sum(baseline) / len(baseline))
 
 
-def news_price_divergence(bars: list, sentiment_score, lookback: int = LOOKBACK):
+def _day(article) -> str:
+    return str(article.get("published_at") or "")[:10]
+
+
+def drop_period_sentiment(articles: list, start: str, end: str):
+    """(confidence-weighted sentiment, article count) of the counted articles published from `start`
+    to `end` (dates, inclusive), or (None, 0) when there is none. Counted = relevant, dated, not a
+    duplicate (Step 6 sets analysis["counted"])."""
+    total = weight = 0.0
+    count = 0
+    for a in articles or []:
+        an = a.get("analysis") or {}
+        day = _day(a)
+        if not an.get("counted") or not (start <= day <= end):
+            continue
+        s, c = an.get("sentiment"), an.get("confidence")
+        if not (_num(s) and _num(c)) or c <= 0:
+            continue
+        total += s * c
+        weight += c
+        count += 1
+    return (round(total / weight, 3), count) if weight else (None, 0)
+
+
+def news_price_divergence(bars: list, articles: list, lookback: int = LOOKBACK):
     """
     Return the divergence dict when positive news meets a sharp price drop, else None.
-
     Examines the last `lookback` rolling 3-session windows (so a flag stays lit for
-    several sessions after the drop). Picks the strongest qualifying window: strong
-    tier first, then the lowest 3-day return.
+    several sessions after the drop). A window qualifies when its 3-session return is at the
+    strong or mild threshold AND the articles published during that window are clearly
+    positive. Picks the strongest qualifying window: strong tier first, then the lowest return.
     """
-    if not _num(sentiment_score) or sentiment_score <= SENTIMENT_MIN:
-        return None
     bars = [b for b in (bars or []) if isinstance(b, dict) and _num(b.get("c")) and b["c"] > 0
             and isinstance(b.get("d"), str)]
     if len(bars) < 4:
         return None
-
     best = None
     for i in range(max(3, len(bars) - lookback), len(bars)):
         r3 = round(bars[i]["c"] / bars[i - 3]["c"] - 1, 6)  # rounded so -10.0% sits exactly on the threshold
@@ -58,20 +82,25 @@ def news_price_divergence(bars: list, sentiment_score, lookback: int = LOOKBACK)
             tier = "mild"
         else:
             continue
+        sentiment, count = drop_period_sentiment(articles, bars[i - 3]["d"], bars[i]["d"])
+        if sentiment is None or sentiment <= SENTIMENT_MIN:
+            continue
         key = (tier == "strong", -r3)
         if best is None or key > best[0]:
-            best = (key, tier, r3, ratio, bars[i]["d"])
-
+            best = (key, tier, r3, ratio, i, sentiment, count)
     if best is None:
         return None
-    _, tier, r3, ratio, trigger_date = best
+    _, tier, r3, ratio, i, sentiment, count = best
     return {
         "flag": True,
         "tier": tier,
         "return_3d": round(r3, 4),
         "return_1d": round(bars[-1]["c"] / bars[-2]["c"] - 1, 4),
+        "return_since": round(bars[-1]["c"] / bars[i]["c"] - 1, 4),
         "volume_ratio": round(ratio, 2) if ratio is not None else None,
-        "sentiment": round(float(sentiment_score), 3),
+        "sentiment": sentiment,
+        "news_count": count,
         "as_of": bars[-1]["d"],
-        "trigger_date": trigger_date,
+        "drop_start": bars[i - 3]["d"],
+        "trigger_date": bars[i]["d"],
     }

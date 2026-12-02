@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { renderToString } from 'react-dom/server';
 import SignalsCell from '../components/SignalsCell.tsx';
-import { activeSignalCount, buildSignalSlots } from '../utils/signals.ts';
+import { activeSignalCount, buildSignalSlots, divergenceMessage } from '../utils/signals.ts';
 import type { Stock } from '../api.ts';
 
 const div = (tier: 'strong' | 'mild') => ({
@@ -46,5 +46,22 @@ describe('SignalsCell markup', () => {
   it('puts DIV before G▼ when both are present', () => {
     const both = renderToString(<SignalsCell stock={mk({ news_price_divergence: div('strong'), guidance_signal: neg })} />);
     expect(both.indexOf('divergence-badge')).toBeLessThan(both.indexOf('guidance-marker'));
+  });
+});
+
+describe('the warning text (divergenceMessage)', () => {
+  it('names the drop dates, the news from those days and the change since (SNDK 2026-12-02)', () => {
+    const msg = divergenceMessage({
+      flag: true, tier: 'strong', return_3d: -0.1743, return_1d: 0.045, volume_ratio: 0.87, sentiment: 0.55,
+      as_of: '2026-12-01', trigger_date: '2026-11-24', drop_start: '2026-11-19', return_since: 0.2042, news_count: 2,
+    });
+    expect(msg).toBe('Price fell 17.4% Nov 19–Nov 24 while the news published then was positive (2 articles from those days); +20.4% since: check why');
+  });
+  it('falls back to the end date for a warning stored before the dates were written', () => {
+    const msg = divergenceMessage({
+      flag: true, tier: 'strong', return_3d: -0.1743, return_1d: null, volume_ratio: null, sentiment: 0.5,
+      as_of: '2026-12-01', trigger_date: '2026-11-24',
+    });
+    expect(msg).toBe('Price fell 17.4% in 3 days to Nov 24 while the news published then was positive: check why');
   });
 });

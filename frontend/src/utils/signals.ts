@@ -1,9 +1,19 @@
 import type { GuidanceSignal, NewsArticle, NewsPriceDivergence, Stock } from '../api.ts';
 
-/** Tooltip/banner text for the price-vs-news divergence flag. */
+function shortDate(iso: string): string {
+  const [y, m, day] = iso.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, day)).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
+}
+function signedPct(x: number): string {
+  return `${x >= 0 ? '+' : '−'}${Math.abs(x * 100).toFixed(1)}%`;
+}
+/** Tooltip/banner text for the warning: when the price fell, while the news published then was positive, and the change since. */
 export function divergenceMessage(d: NewsPriceDivergence): string {
   const drop = (Math.abs(d.return_3d) * 100).toFixed(1);
-  return `Price fell ${drop}% in 3 days while news is positive: check why`;
+  const when = d.drop_start ? `${shortDate(d.drop_start)}–${shortDate(d.trigger_date)}` : `in 3 days to ${shortDate(d.trigger_date)}`;
+  const news = d.news_count != null ? ` (${d.news_count} article${d.news_count === 1 ? '' : 's'} from those days)` : '';
+  const since = d.return_since != null ? `; ${signedPct(d.return_since)} since` : '';
+  return `Price fell ${drop}% ${when} while the news published then was positive${news}${since}: check why`;
 }
 
 export function isNegativeGuidance(g: GuidanceSignal | null | undefined): boolean {

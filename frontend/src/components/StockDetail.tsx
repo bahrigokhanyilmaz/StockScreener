@@ -178,7 +178,7 @@ export default function StockDetail({ ticker, onClose }: Props) {
               <span className="divergence-meta">
                 {' '}(sentiment {stock.news_price_divergence.sentiment >= 0 ? '+' : ''}{stock.news_price_divergence.sentiment.toFixed(2)}
                 {stock.news_price_divergence.volume_ratio != null ? `, volume ${stock.news_price_divergence.volume_ratio.toFixed(1)}x normal` : ''}
-                , as of {stock.news_price_divergence.as_of})
+                , prices checked {stock.news_price_divergence.as_of})
               </span>
             </div>
           )}

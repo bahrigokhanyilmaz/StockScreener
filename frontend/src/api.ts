@@ -17,6 +17,9 @@ export interface NewsPriceDivergence {
   sentiment: number;
   as_of: string;
   trigger_date: string;
+  drop_start?: string;        // close the drop is measured from (written from 2026-12-02)
+  return_since?: number;      // last close vs the close the drop ended on
+  news_count?: number;        // articles published during the drop that the sentiment comes from
 }
 
 export interface GuidanceAnalystAction {

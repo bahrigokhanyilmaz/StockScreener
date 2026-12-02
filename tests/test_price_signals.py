@@ -24,18 +24,27 @@ def hlio_bars(through=None):
     return [b for b in bars if through is None or b["d"] <= through]
 
 
+def news(sentiment, start="2026-09-01", days=120, confidence=0.8):
+    """One counted article per calendar day from `start`, all with `sentiment` (Step 6 analysis shape)."""
+    from datetime import date, timedelta
+    d0 = date.fromisoformat(start)
+    return [{"title": f"story {k}", "published_at": f"{d0 + timedelta(days=k)} 14:00:00",
+             "analysis": {"relevant": True, "counted": True, "sentiment": sentiment, "confidence": confidence}}
+            for k in range(days)]
+
+
 def flat(n, close=100.0, vol=1000):
     return [{"d": f"2026-10-{i + 1:02d}", "c": close, "v": vol} for i in range(n)]
 
 
 @pytest.mark.regression
 def test_hlio_flag_triggers_on_real_bars_nov_5_and_6():
-    nov5 = ps.news_price_divergence(hlio_bars("2026-11-05"), 0.727)
+    nov5 = ps.news_price_divergence(hlio_bars("2026-11-05"), news(0.727))
     assert nov5["tier"] == "strong" and nov5["flag"] is True
     assert nov5["return_3d"] == pytest.approx(-0.1095, abs=1e-4)
     assert nov5["volume_ratio"] == pytest.approx(2.5, abs=0.1)
 
-    nov6 = ps.news_price_divergence(hlio_bars("2026-11-06"), 0.727)
+    nov6 = ps.news_price_divergence(hlio_bars("2026-11-06"), news(0.727))
     assert nov6["return_3d"] == pytest.approx(-0.3067, abs=1e-4)
     assert nov6["return_1d"] == pytest.approx(-0.2105, abs=1e-4)
     assert nov6["trigger_date"] == "2026-11-06" and nov6["as_of"] == "2026-11-06"
@@ -44,29 +53,29 @@ def test_hlio_flag_triggers_on_real_bars_nov_5_and_6():
 
 @pytest.mark.regression
 def test_hlio_not_flagged_before_drop():
-    assert ps.news_price_divergence(hlio_bars("2026-11-04"), 0.727) is None
+    assert ps.news_price_divergence(hlio_bars("2026-11-04"), news(0.727)) is None
 
 
 @pytest.mark.unit
 def test_flag_stays_lit_for_lookback_then_clears():
     lit = [d for d in ("2026-11-09", "2026-11-12", "2026-11-13", "2026-11-16")
-           if ps.news_price_divergence(hlio_bars(d), 0.727)]
+           if ps.news_price_divergence(hlio_bars(d), news(0.727))]
     assert lit == ["2026-11-09", "2026-11-12", "2026-11-13", "2026-11-16"]
     # trigger date stays the worst window, as_of moves
-    r = ps.news_price_divergence(hlio_bars("2026-11-12"), 0.727)
+    r = ps.news_price_divergence(hlio_bars("2026-11-12"), news(0.727))
     assert r["trigger_date"] == "2026-11-06" and r["as_of"] == "2026-11-12"
-    assert ps.news_price_divergence(hlio_bars("2026-11-17"), 0.727) is None
+    assert ps.news_price_divergence(hlio_bars("2026-11-17"), news(0.727)) is None
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize("sentiment", [0.3, 0.1, 0.0, -0.5, None, "x", True])
 def test_sentiment_gate(sentiment):
-    assert ps.news_price_divergence(hlio_bars("2026-11-06"), sentiment) is None
+    assert ps.news_price_divergence(hlio_bars("2026-11-06"), news(sentiment)) is None
 
 
 @pytest.mark.unit
 def test_sentiment_just_above_gate_flags():
-    assert ps.news_price_divergence(hlio_bars("2026-11-06"), 0.301)["flag"] is True
+    assert ps.news_price_divergence(hlio_bars("2026-11-06"), news(0.301))["flag"] is True
 
 
 @pytest.mark.unit
@@ -74,9 +83,9 @@ def test_mild_tier_needs_volume():
     bars = flat(25)
     bars[-1]["c"] = 92.0                     # -8% over 3 sessions (c[i-3]=100)
     bars[-1]["v"] = 1000                     # no volume spike
-    assert ps.news_price_divergence(bars, 0.5) is None
+    assert ps.news_price_divergence(bars, news(0.5)) is None
     bars[-1]["v"] = 2500                     # 2.5x baseline
-    r = ps.news_price_divergence(bars, 0.5)
+    r = ps.news_price_divergence(bars, news(0.5))
     assert r["tier"] == "mild" and r["volume_ratio"] == 2.5
 
 
@@ -85,37 +94,72 @@ def test_mild_tier_not_reached_above_seven_percent_drop():
     bars = flat(25)
     bars[-1]["c"] = 94.0                     # -6%
     bars[-1]["v"] = 9000
-    assert ps.news_price_divergence(bars, 0.5) is None
+    assert ps.news_price_divergence(bars, news(0.5)) is None
 
 
 @pytest.mark.unit
 def test_strong_tier_without_volume_data():
     bars = [{"d": f"2026-10-{i + 1:02d}", "c": c} for i, c in enumerate([100, 100, 100, 100, 88])]
-    r = ps.news_price_divergence(bars, 0.5)
+    r = ps.news_price_divergence(bars, news(0.5))
     assert r["tier"] == "strong" and r["volume_ratio"] is None
 
 
 @pytest.mark.unit
 def test_exactly_ten_percent_is_strong_and_nine_is_not():
     assert ps.news_price_divergence(
-        [{"d": f"2026-10-0{i}", "c": c, "v": 1} for i, c in enumerate([100, 100, 100, 90], 1)], 0.5
+        [{"d": f"2026-10-0{i}", "c": c, "v": 1} for i, c in enumerate([100, 100, 100, 90], 1)], news(0.5)
     )["tier"] == "strong"
     assert ps.news_price_divergence(
-        [{"d": f"2026-10-0{i}", "c": c, "v": 1} for i, c in enumerate([100, 100, 100, 91], 1)], 0.5
+        [{"d": f"2026-10-0{i}", "c": c, "v": 1} for i, c in enumerate([100, 100, 100, 91], 1)], news(0.5)
     ) is None
 
 
 @pytest.mark.unit
 def test_too_few_or_bad_bars_returns_none():
-    assert ps.news_price_divergence([], 0.5) is None
-    assert ps.news_price_divergence(None, 0.5) is None
-    assert ps.news_price_divergence(flat(3), 0.5) is None
+    assert ps.news_price_divergence([], news(0.5)) is None
+    assert ps.news_price_divergence(None, news(0.5)) is None
+    assert ps.news_price_divergence(flat(3), news(0.5)) is None
     bad = [{"d": "2026-10-01", "c": 100}, {"d": "2026-10-02"}, {"d": "2026-10-03", "c": float("nan")},
            {"d": "2026-10-04", "c": 0}]
-    assert ps.news_price_divergence(bad, 0.5) is None
+    assert ps.news_price_divergence(bad, news(0.5)) is None
 
 
 @pytest.mark.unit
 def test_rising_stock_never_flags():
     bars = [{"d": f"2026-10-{i + 1:02d}", "c": 100 + i, "v": 1000} for i in range(25)]
-    assert ps.news_price_divergence(bars, 0.9) is None
+    assert ps.news_price_divergence(bars, news(0.9)) is None
+
+
+SNDK_BARS = [{"d": d, "c": c, "v": 1} for d, c in [
+    ("2026-11-11", 122.21), ("2026-11-12", 117.18), ("2026-11-13", 110.63), ("2026-11-16", 101.14),
+    ("2026-11-17", 99.66), ("2026-11-18", 97.03), ("2026-11-19", 94.40), ("2026-11-20", 79.24),
+    ("2026-11-23", 87.71), ("2026-11-24", 77.95), ("2026-11-25", 73.61), ("2026-11-27", 85.36),
+    ("2026-11-30", 89.83), ("2026-12-01", 93.87)]]
+
+
+def _art(day, sentiment, counted=True):
+    return {"published_at": f"{day} 14:00:00",
+            "analysis": {"relevant": counted, "counted": counted, "sentiment": sentiment, "confidence": 0.8}}
+
+
+@pytest.mark.regression
+def test_news_written_after_the_drop_does_not_flag_it():
+    """SNDK 2026-12-01: fell 17.4% Nov 19-24; all 10 stored articles are from Nov 27-Dec 1 (the rebound),
+    sentiment +0.50. Base code flagged it ("price fell while news is positive")."""
+    after = [_art(d, 0.65) for d in ("2026-11-27", "2026-11-30", "2026-11-30", "2026-12-01")]
+    assert ps.news_price_divergence(SNDK_BARS, after) is None
+
+
+@pytest.mark.unit
+def test_positive_news_during_the_drop_flags_it_with_its_dates():
+    during = [_art("2026-11-21", 0.6), _art("2026-11-24", 0.5), _art("2026-11-30", -0.9)]
+    r = ps.news_price_divergence(SNDK_BARS, during)
+    assert r["drop_start"] == "2026-11-19" and r["trigger_date"] == "2026-11-24"
+    assert r["return_3d"] == pytest.approx(-0.1743, abs=1e-4) and r["news_count"] == 2
+    assert r["sentiment"] == pytest.approx(0.55) and r["return_since"] == pytest.approx(93.87 / 77.95 - 1, abs=1e-4)
+
+
+@pytest.mark.unit
+def test_uncounted_or_negative_drop_news_does_not_flag():
+    assert ps.news_price_divergence(SNDK_BARS, [_art("2026-11-21", 0.8, counted=False)]) is None
+    assert ps.news_price_divergence(SNDK_BARS, [_art("2026-11-21", 0.2)]) is None       # not clearly positive

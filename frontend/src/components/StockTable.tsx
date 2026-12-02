@@ -234,7 +234,7 @@ export default function StockTable({ stocks, trends, ownedSymbols, industryAvera
     { key: 'symbol', label: 'Stock', className: 'sticky-col', tooltip: 'Company ticker and name' },
     { key: 'investability_score', label: 'Score', className: 'sticky-col-2', tooltip: 'Investability Score (0-100): 60% fundamentals + 25% sentiment + 15% competition + risk and earnings-guidance penalties' },
     { key: 'risk_flags', label: 'Risk', tooltip: 'Active risk flags from news analysis (hover for details)' },
-    { key: 'signals', label: 'Signals', tooltip: 'DIV = price fell while news is positive.\nG▼ = negative earnings guidance.\nA▼ = analyst downgrade in the last 30 days.\nT▼ = price target cut of 10% or more in the last 30 days.\nE▼ = FY1 EPS estimate revised down 3% or more.' },
+    { key: 'signals', label: 'Signals', tooltip: 'DIV = price fell sharply while the news published during the drop was positive.\nG▼ = negative earnings guidance.\nA▼ = analyst downgrade in the last 30 days.\nT▼ = price target cut of 10% or more in the last 30 days.\nE▼ = FY1 EPS estimate revised down 3% or more.' },
     { key: 'competition_score', label: 'Comp', tooltip: 'Competition score (1=dominant, 5=fragmented). Shows HHI→Claude-adjusted. Factors in AI disruption threat (how easily offerings can be replicated by AI). Lower is better. Hover a value for reasoning.' },
     { key: 'tracking_status', label: 'Status', tooltip: 'ACTIVE = passes current filters. GRACE = previously active, monitoring for 30 days.' },
     { key: 'first_tracked', label: 'Days', tooltip: 'Days since the stock was first tracked by the pipeline' },

@@ -47,7 +47,9 @@ def _stock(symbol="HLIO", sentiment=0.727, scored=2, total=6, **extra):
     return {"symbol": symbol, "passes_screen": True, "price": 44.35, "price_as_of": "2026-11-19",
             "sentiment": {"sentiment_score": sentiment, "confidence": 0.8,
                           "scored_count": scored, "article_count": total, "risk_flags": []},
-            "articles": [], **extra}
+            "articles": [{"published_at": f"2026-{m:02d}-{d:02d} 14:00:00",
+                          "analysis": {"relevant": True, "counted": True, "sentiment": sentiment, "confidence": 0.8}}
+                         for m in (10, 11) for d in range(1, 29)], **extra}
 
 
 @pytest.mark.integration
