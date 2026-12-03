@@ -96,3 +96,26 @@ def test_vendored_copies_identical():
     ref = open(os.path.join(LAMBDAS_DIR, "shared", "analyst.py"), "rb").read()
     for lam in ("enrichment", "score-calculator"):
         assert open(os.path.join(LAMBDAS_DIR, lam, "analyst.py"), "rb").read() == ref
+
+
+# ---------- split-adjusted targets (SNDK 8-for-1 on 2026-11-20, recorded 2026-12-02) ----------
+@pytest.mark.regression
+def test_targets_use_the_split_adjusted_value():
+    """Base code read priceTarget (as published): $2,150 mean against a $90 post-split price."""
+    import json
+    rows = json.load(open(os.path.join(os.path.dirname(__file__), "fixtures", "contracts",
+                                       "fmp_price-target-news_SNDK.json")))["rows"]
+    out = analyst.parse_price_targets(rows, "SNDK", "Sandisk Corporation", "2026-12-02")
+    assert out["count"] == 3 and out["target"] == pytest.approx((300 + 250 + 256.25) / 3, abs=0.01)   # 268.75
+    mizuho = [c for c in out["changes"] if c["firm"] == "Mizuho Securities"]
+    assert mizuho and mizuho[0]["from_target"] == pytest.approx(234.38) and mizuho[0]["pct"] > 0   # 1,875 -> 2,050 pre-split
+
+
+@pytest.mark.unit
+def test_a_pre_split_and_a_post_split_target_are_not_a_cut():
+    rows = [{**t("Goldman Sachs", 2000, "2026-10-30", "Sandisk (ACM) PT raised"), "adjPriceTarget": 250},
+            {**t("Goldman Sachs", 260, "2026-11-25", "Sandisk (ACM) PT raised"), "adjPriceTarget": 260}]
+    out = analyst.parse_price_targets(rows, "ACM", "Acme Corp", "2026-12-02")
+    assert out["target"] == 260 and out["changes"][0]["pct"] == pytest.approx(4.0)   # base code: -87%
+    no_adj = [t("Barclays", 50, "2026-11-25", "Acme (ACM) PT set")]
+    assert analyst.parse_price_targets(no_adj, "ACM", "Acme Corp", "2026-12-02")["target"] == 50   # fallback

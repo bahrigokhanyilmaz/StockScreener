@@ -163,7 +163,12 @@ def parse_price_targets(rows, symbol, company_name, today, window_days=90) -> di
     for r in rows:
         if not isinstance(r, dict) or r.get("symbol") != symbol:
             continue
-        price, d, firm = _num(r.get("priceTarget")), _day(r.get("publishedDate")), r.get("analystCompany")
+        # adjPriceTarget is the target restated for later stock splits; priceTarget is as published.
+        # SNDK (8-for-1 on 2026-11-20): Rosenblatt $2,400 published = $300 per current share; the
+        # published value gave a $2,150 target against a $90 price (recorded 2026-12-02).
+        adj = _num(r.get("adjPriceTarget"))
+        price = adj if adj is not None and adj > 0 else _num(r.get("priceTarget"))
+        d, firm = _day(r.get("publishedDate")), r.get("analystCompany")
         if price is None or price <= 0 or d is None or d > t or not firm:
             continue
         if not _about_company(r.get("newsTitle"), symbol, core):
