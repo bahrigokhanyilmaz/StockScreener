@@ -28,6 +28,7 @@ Cost Estimate:
 
 import json
 import os
+import re
 import time
 from datetime import datetime, timezone
 
@@ -281,6 +282,18 @@ RECENCY_FLOOR = 0.05
 WIRE_WEIGHT = 0.5
 WIRE_SOURCES = ("business wire", "businesswire", "globenewswire", "globe newswire",
                 "pr newswire", "prnewswire", "accesswire")
+# Analyst-note articles (price-target and rating recaps, estimate-revision write-ups) restate opinions
+# the analyst adjustment in Step 7 already scores (downgrades, upgrades, target cuts and raises), and the
+# model rates them positive without comparing the target to the price (POWL 2026-12-08: Argus target
+# $173 on a $162 stock, rated +0.65). They keep a quarter of the weight, unless they carry a risk flag.
+# Earnings releases, transcripts and call recaps are not analyst notes.
+ANALYST_NOTE_WEIGHT = 0.25
+_ANALYST_NOTE_TITLE = re.compile(
+    r"price target|target price|price objective|\banalysts?\b|upgrad|downgrad|\bratings?\b"
+    r"|reiterat|initiat\w* coverage|\bbrokers?\b|undervalued after", re.IGNORECASE)
+_NOT_ANALYST_NOTE_TITLE = re.compile(
+    r"earnings call|call highlights|transcript|\bresults\b|\breports?\b.{0,30}\b(quarter|q[1-4]|fiscal)\b|8-k",
+    re.IGNORECASE)
 # Industry HHI (Step 2 writes INDUSTRY_AVG items every run): older than this it is not used.
 # 7 days covers a long weekend plus one missed run.
 
@@ -321,12 +334,18 @@ def _is_company_wire(article: dict) -> bool:
     return any(w in source for w in WIRE_SOURCES)
 
 
+def is_analyst_note(article: dict) -> bool:
+    """True for a price-target / rating / estimate-revision write-up (by title)."""
+    title = str(article.get("title") or "")
+    return bool(_ANALYST_NOTE_TITLE.search(title) and not _NOT_ANALYST_NOTE_TITLE.search(title))
 def _article_weight(article: dict, now: datetime) -> float:
-    """confidence x recency x source. Wires keep full weight when they carry a risk flag."""
+    """confidence x recency x source. Wires and analyst notes keep full weight when they carry a risk flag."""
     analysis = article["analysis"]
     age_days = max(0.0, article_age_days(article.get("published_at"), now))
     recency = max(RECENCY_FLOOR, 0.5 ** (age_days / RECENCY_HALF_LIFE_DAYS))
     source = WIRE_WEIGHT if _is_company_wire(article) and not analysis.get("risk_flags") else 1.0
+    if analysis.get("analyst_note") and not analysis.get("risk_flags"):
+        source = min(source, ANALYST_NOTE_WEIGHT)
     return analysis["confidence"] * recency * source
 
 
@@ -349,8 +368,8 @@ def calculate_aggregate_sentiment(analyzed_articles: list, now: datetime = None)
     - The same event reported twice counts once (near-duplicate titles within
       2 days; the more confident article is kept). Every analyzed article gets
       analysis["counted"] (and analysis["duplicate_of"] for dropped ones) set in place.
-    - weight = confidence x recency (half-life 4 days) x source (wires 0.5
-      unless the article carries a risk flag)
+    - weight = confidence x recency (half-life 4 days) x source (wires 0.5, analyst notes
+      0.25, unless the article carries a risk flag)
 
     sentiment_score = sum(sentiment x weight) / sum(weight).
     confidence = sum(weight x confidence) / sum(weight).
@@ -379,6 +398,7 @@ def calculate_aggregate_sentiment(analyzed_articles: list, now: datetime = None)
     for article in analyzed_articles:
         analysis = article["analysis"]
         analysis["counted"] = id(article) in kept_ids
+        analysis["analyst_note"] = is_analyst_note(article)
         if id(article) in {id(a) for a in eligible} and not analysis["counted"]:
             analysis["duplicate_of"] = dropped.get(article.get("title", ""), "")
 

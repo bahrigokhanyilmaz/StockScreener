@@ -86,7 +86,7 @@ def test_undated_articles_are_excluded_and_future_skew_has_full_weight():
 @pytest.mark.unit
 def test_wire_downweighted_unless_risk_flag():
     wire = art("Co announces record year", 1.0, source="Business Wire")
-    indep = art("Analyst sees trouble", -1.0, source="Reuters")
+    indep = art("Reuters sees trouble ahead", -1.0, source="Reuters")
     agg = sa.calculate_aggregate_sentiment([wire, indep], now=NOW)
     assert agg["sentiment_score"] == pytest.approx((0.5 - 1.0) / 1.5, abs=1e-3)
     flagged = art("Co discloses SEC probe", -1.0, source="GlobeNewswire", flags=["SEC_investigation"])
@@ -162,3 +162,31 @@ def test_prompt_formats_and_keeps_json_contract():
     assert "Article title: t" in out
     keys = re.findall(r'^\s+"(\w+)":', out, flags=re.M)
     assert keys == ["relevant", "sentiment", "confidence", "summary", "risk_flags"]
+@pytest.mark.unit
+@pytest.mark.parametrize("title,expected", [
+    ("Is Powell Industries (POWL) Undervalued After Argus Lifted Its Price Target?", True),
+    ("Powell Industries, Inc. (NASDAQ:POWL) Stock Has Average Price Target of $179.33 According to Analysts", True),
+    ("Powell Industries (NASDAQ:POWL) Stock Gets Downgrade from JPMorgan Chase & Co.", True),
+    ("Earnings Upgrades Put Powell Industries Stock In Focus", True),
+    ("Helios Technologies Q3 Earnings Call Highlights", False),
+    ("Powell Industries Reports Fourth Quarter Fiscal 2026 Results", False),
+    ("Powell wins $200 million LNG order", False),
+])
+def test_is_analyst_note(title, expected):
+    assert sa.is_analyst_note({"title": title}) is expected
+@pytest.mark.regression
+def test_analyst_note_recaps_weigh_a_quarter_and_are_stamped():
+    """POWL 2026-12-08: target recaps rated +0.65 outweighed the rest of the news."""
+    arts = [art("Powell wins $200 million LNG order", 0.0, conf=0.8),
+            art("Is Powell (POWL) Undervalued After Argus Lifted Its Price Target?", 0.65, conf=0.8)]
+    agg = sa.calculate_aggregate_sentiment(arts, now=NOW)
+    assert [a["analysis"]["analyst_note"] for a in arts] == [False, True]
+    assert agg["sentiment_score"] == pytest.approx(0.65 * 0.25 / 1.25, abs=1e-3)
+@pytest.mark.unit
+def test_analyst_note_with_risk_flag_keeps_full_weight():
+    arts = [art("Powell wins order", 0.0), art("Analyst downgrade on lawsuit", -0.8, flags=["lawsuit"])]
+    agg = sa.calculate_aggregate_sentiment(arts, now=NOW)
+    assert agg["sentiment_score"] == pytest.approx(-0.4, abs=1e-3)
+@pytest.mark.regression
+def test_guidance_below_consensus_is_not_an_analyst_note():
+    assert sa.is_analyst_note({"title": "Helios Q4 sales guide below consensus"}) is False

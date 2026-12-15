@@ -899,6 +899,13 @@ def _from_decimal(obj):
     return obj
 
 
+def negative_analyst_dates(stock: dict) -> list:
+    """Dates of the stock's analyst downgrades and price-target cuts (pct <= -10), which explain a price drop."""
+    dates = [str(a.get("date")) for a in stock.get("analyst_actions") or []
+             if isinstance(a, dict) and str(a.get("action") or "").lower() == "downgrade" and a.get("date")]
+    dates += [str(c.get("date")) for c in stock.get("analyst_target_changes") or []
+              if isinstance(c, dict) and isinstance(c.get("pct"), (int, float)) and c["pct"] <= -10 and c.get("date")]
+    return dates
 def attach_news_price_divergence(scored_stocks: list, table) -> None:
     """
     Set stock["news_price_divergence"] for stocks whose news published during a sharp drop
@@ -920,7 +927,8 @@ def attach_news_price_divergence(scored_stocks: list, table) -> None:
         except Exception as e:
             print(f"    {symbol}: WARN could not read bars for divergence ({type(e).__name__})")
             continue
-        flag = news_price_divergence(_from_decimal(item.get("bars") or []), articles)
+        flag = news_price_divergence(_from_decimal(item.get("bars") or []), articles,
+                                     catalyst_dates=negative_analyst_dates(stock))
         if flag:
             stock["news_price_divergence"] = flag
 

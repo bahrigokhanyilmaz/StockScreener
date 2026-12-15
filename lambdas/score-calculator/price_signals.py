@@ -9,12 +9,20 @@ drop period there is no flag. Prices come from the stored FINAL daily bars only.
 
 Bars are ascending dicts: {"d": "YYYY-MM-DD", "c": close, "v": volume, ...}.
 Returns are fractions (-0.307 = -30.7%).
+
+A drop is EXPLAINED, and not flagged, when a negative catalyst (analyst downgrade, price-target cut, or a
+counted article with sentiment <= CATALYST_SENTIMENT) is dated from CATALYST_LOOKBACK sessions before the
+window's starting close through its last close: news precedes the price reaction (POWL: JPMorgan downgrade
+on 12/2, close 12/3 up, fell 13.1% by 12/8; the flag counted only two target-recap articles). Analyst-note
+articles (`analysis.analyst_note`, set by Step 6) restate analyst opinion and are not evidence of good news.
 """
 
 SENTIMENT_MIN = 0.3          # sentiment of the drop-period articles must be above this ("clearly positive")
 STRONG_RETURN_3D = -0.10     # 3-session return at or below this: strong tier
 MILD_RETURN_3D = -0.07       # at or below this AND volume_ratio >= MILD_VOLUME_RATIO: mild tier
 MILD_VOLUME_RATIO = 2.0
+CATALYST_SENTIMENT = -0.3    # a counted article at or below this explains a drop
+CATALYST_LOOKBACK = 3        # sessions before the window's starting close in which a catalyst still counts
 LOOKBACK = 5                 # rolling 3-session windows examined, newest first
 BASELINE_BARS = 20           # volume baseline: the 20 bars before the window
 MIN_BASELINE_BARS = 10
@@ -43,13 +51,13 @@ def _day(article) -> str:
 def drop_period_sentiment(articles: list, start: str, end: str):
     """(confidence-weighted sentiment, article count) of the counted articles published from `start`
     to `end` (dates, inclusive), or (None, 0) when there is none. Counted = relevant, dated, not a
-    duplicate (Step 6 sets analysis["counted"])."""
+    duplicate (Step 6 sets analysis["counted"]) and not an analyst note."""
     total = weight = 0.0
     count = 0
     for a in articles or []:
         an = a.get("analysis") or {}
         day = _day(a)
-        if not an.get("counted") or not (start <= day <= end):
+        if not an.get("counted") or an.get("analyst_note") or not (start <= day <= end):
             continue
         s, c = an.get("sentiment"), an.get("confidence")
         if not (_num(s) and _num(c)) or c <= 0:
@@ -60,13 +68,25 @@ def drop_period_sentiment(articles: list, start: str, end: str):
     return (round(total / weight, 3), count) if weight else (None, 0)
 
 
-def news_price_divergence(bars: list, articles: list, lookback: int = LOOKBACK):
+def has_negative_catalyst(articles: list, catalyst_dates, start: str, end: str) -> bool:
+    """True when a downgrade / target cut (`catalyst_dates`, YYYY-MM-DD) or a counted article with
+    sentiment <= CATALYST_SENTIMENT is dated from `start` to `end` inclusive."""
+    for d in catalyst_dates or []:
+        if isinstance(d, str) and start <= d[:10] <= end:
+            return True
+    for a in articles or []:
+        an = a.get("analysis") or {}
+        s = an.get("sentiment")
+        if an.get("counted") and _num(s) and s <= CATALYST_SENTIMENT and start <= _day(a) <= end:
+            return True
+    return False
+def news_price_divergence(bars: list, articles: list, lookback: int = LOOKBACK, catalyst_dates=None):
     """
     Return the divergence dict when positive news meets a sharp price drop, else None.
     Examines the last `lookback` rolling 3-session windows (so a flag stays lit for
     several sessions after the drop). A window qualifies when its 3-session return is at the
     strong or mild threshold AND the articles published during that window are clearly
-    positive. Picks the strongest qualifying window: strong tier first, then the lowest return.
+    positive and no negative catalyst explains the drop (see module docstring). Picks the strongest qualifying window: strong tier first, then the lowest return.
     """
     bars = [b for b in (bars or []) if isinstance(b, dict) and _num(b.get("c")) and b["c"] > 0
             and isinstance(b.get("d"), str)]
@@ -84,6 +104,8 @@ def news_price_divergence(bars: list, articles: list, lookback: int = LOOKBACK):
             continue
         sentiment, count = drop_period_sentiment(articles, bars[i - 3]["d"], bars[i]["d"])
         if sentiment is None or sentiment <= SENTIMENT_MIN:
+            continue
+        if has_negative_catalyst(articles, catalyst_dates, bars[max(0, i - 3 - CATALYST_LOOKBACK)]["d"], bars[i]["d"]):
             continue
         key = (tier == "strong", -r3)
         if best is None or key > best[0]:

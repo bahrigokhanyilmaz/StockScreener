@@ -163,3 +163,34 @@ def test_positive_news_during_the_drop_flags_it_with_its_dates():
 def test_uncounted_or_negative_drop_news_does_not_flag():
     assert ps.news_price_divergence(SNDK_BARS, [_art("2026-11-21", 0.8, counted=False)]) is None
     assert ps.news_price_divergence(SNDK_BARS, [_art("2026-11-21", 0.2)]) is None       # not clearly positive
+# --- POWL 2026-12-11: JPMorgan downgrade 12/2, then a 13.1% drop 12/3 -> 12/8 flagged "news positive" ---
+POWL_BARS = [{"d": d, "c": c, "v": v} for d, c, v in [
+    ("2026-11-30", 164.56, 726231), ("2026-12-01", 182.48, 902176), ("2026-12-02", 181.99, 629135),
+    ("2026-12-03", 183.13, 380190), ("2026-12-04", 168.85, 646954), ("2026-12-07", 162.57, 614419),
+    ("2026-12-08", 159.12, 604134)]]
+def _powl_articles(note=False):
+    return [
+        {"published_at": "2026-12-02 13:06:37", "analysis": {"relevant": True, "counted": True, "sentiment": -0.65, "confidence": 0.85}},
+        {"published_at": "2026-12-06 11:14:47", "analysis": {"relevant": True, "counted": True, "sentiment": 0.3, "confidence": 0.45, "analyst_note": note}},
+        {"published_at": "2026-12-08 07:07:22", "analysis": {"relevant": True, "counted": True, "sentiment": 0.65, "confidence": 0.55, "analyst_note": note}},
+    ]
+@pytest.mark.regression
+def test_powl_downgrade_before_the_drop_explains_it():
+    """Old code flagged it: the downgrade article (12/2) fell before the window start (12/3 close)."""
+    assert ps.news_price_divergence(POWL_BARS, _powl_articles(), catalyst_dates=["2026-12-02"]) is None
+@pytest.mark.regression
+def test_powl_negative_article_before_the_drop_explains_it():
+    assert ps.news_price_divergence(POWL_BARS, _powl_articles()) is None
+@pytest.mark.regression
+def test_powl_target_recaps_are_not_positive_evidence():
+    arts = _powl_articles(note=True)[1:]       # no negative article, only the two recaps
+    assert ps.news_price_divergence(POWL_BARS, arts) is None
+@pytest.mark.unit
+def test_recaps_without_catalyst_or_note_flag_still_fires():
+    r = ps.news_price_divergence(POWL_BARS, _powl_articles()[1:])
+    assert r["flag"] is True and r["sentiment"] == pytest.approx(0.493, abs=1e-3)
+@pytest.mark.unit
+def test_catalyst_outside_lookback_does_not_explain():
+    # 11/30 is 3 sessions before 12/3 (inside); a downgrade 2026-11-20 is outside
+    assert ps.news_price_divergence(POWL_BARS, _powl_articles()[1:], catalyst_dates=["2026-11-20"])["flag"] is True
+    assert ps.news_price_divergence(POWL_BARS, _powl_articles()[1:], catalyst_dates=["2026-11-30"]) is None
