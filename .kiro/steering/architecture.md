@@ -605,6 +605,7 @@ Architecture:
 | Articles stored in DynamoDB | Per-article risk flags visible in UI. Replaced live TickerTick (which has no flags) |
 | Score calculator timeout 600s | 19 stocks × 12s/stock for prices + descriptions = needs 5+ minutes |
 | Step 1 timeout 15 minutes | Was 10. One companyfacts request per company at 9/s: 535 s on 2026-12-01 (alarm at 800 s) |
+| Step 1 workers 16, memory 1769 MB (2026-12-19) | Step 1 timed out at 900 s on 2026-12-18 (Duration by day: 581-619 s on 12-01..12-14 except 842, 782, 801, 768, 801, 781, 773 s on 12-03, 12-07, 12-09, 12-10, 12-15, 12-16, 12-17). The request limiter is 9/s (floor 516 s), but 8 worker threads only sustain 9/s while a request takes under 0.89 s, and 512 MB is about 0.3 vCPU for 4,600 JSON parses. Cause NOT verified (no per-request timing was logged; SEC latency from a laptop measured 0.35 s). Change: `BUILD_WORKERS` 16, memory 1769 MB (one vCPU), a progress line every 500 companies (elapsed, requests, failures). Check the first Monday run's Duration; if still near 800 s the progress lines show whether the limiter or the CPU is the bound |
 | P/E slider removed from UI | Now industry-relative; no fixed threshold to adjust |
 | Daily change in table (not 30d) | 30d already in detail panel sparkline; daily is more actionable |
 | yfinance blocked from Lambda | Yahoo blocks AWS data center IPs. Can't use from Lambda |

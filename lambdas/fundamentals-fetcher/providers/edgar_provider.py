@@ -743,6 +743,10 @@ class EdgarProvider(DataProvider):
 
     COMPANYFACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json"
 
+    # Worker threads for the companyfacts build. The 9 req/s limiter is meant to be the bound: it is while
+    # a request (download + parse + build) takes under BUILD_WORKERS / 9 s. With 8 workers that was 0.89 s;
+    # Step 1 ran 600 s on 2026-12-01..14, 770-840 s on 6 days after 12-03 and timed out at 900 s on 2026-12-18.
+    BUILD_WORKERS = 16
     COMPANYFACTS_ATTEMPTS = 3        # a 429, 5xx or network error is retried (1 s, then 2 s back-off)
     # Circuit breaker: an SEC outage is a failure RATE, not a count. A full run makes ~5,100 requests;
     # 51 (1%) failed after retries on 2026-12-01 while a 400-request probe had none.
@@ -819,8 +823,9 @@ class EdgarProvider(DataProvider):
             return "built", stock
 
         built = []
-        with ThreadPoolExecutor(max_workers=8) as pool:
+        with ThreadPoolExecutor(max_workers=self.BUILD_WORKERS) as pool:
             futures = {pool.submit(build, pair): pair for pair in pairs}
+            started, done = time.time(), 0
             for future in as_completed(futures):
                 try:
                     outcome, stock = future.result()
@@ -831,6 +836,10 @@ class EdgarProvider(DataProvider):
                     outcome, stock = "error", None
                 with lock:
                     self.build_stats[outcome] += 1
+                done += 1
+                if done % 500 == 0:
+                    print(f"    {done}/{len(pairs)} companies in {time.time() - started:.0f} s "
+                          f"({self.companyfacts_attempts} requests, {self.companyfacts_failures} failed)")
                 if stock is not None:
                     built.append(stock)
         built.sort(key=lambda st: st.symbol)

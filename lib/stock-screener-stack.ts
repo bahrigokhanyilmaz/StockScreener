@@ -111,7 +111,7 @@ export class StockScreenerStack extends cdk.Stack {
       runtime: lambda.Runtime.PYTHON_3_12,
       architecture: lambda.Architecture.ARM_64,
       timeout: cdk.Duration.minutes(15),   // 538 s measured 2026-12-01: ~4,600 companyfacts requests at 9 req/s
-      memorySize: 512,
+      memorySize: 1769,   // one full vCPU: 4,600 companyfacts JSON parses + builds are CPU work (512 MB is ~0.3 vCPU)
       environment: {
         PROVIDER: 'edgar',
         RAW_DATA_BUCKET: rawDataBucket.bucketName,

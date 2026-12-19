@@ -141,6 +141,12 @@ test('Step 1 Lambda has a 15 minute timeout (frames + companyfacts recoveries 50
   });
 });
 
+test('Step 1 Lambda has 1769 MB (one full vCPU) for the companyfacts parsing (timed out at 900 s on 2026-12-18 with 512 MB)', () => {
+  template.hasResourceProperties('AWS::Lambda::Function', {
+    FunctionName: 'stock-screener-fundamentals-fetcher',
+    MemorySize: 1769,
+  });
+});
 function alertsTopicId(): string {
   const topics = template.findResources('AWS::SNS::Topic');
   return Object.keys(topics).find((k) => (topics[k] as any).Properties.TopicName === 'stock-screener-alerts')!;
