@@ -5,6 +5,7 @@ import { calculateTrend } from '../utils/trends.ts';
 import type { TrendData } from '../utils/trends.ts';
 import { scoreColor } from '../utils/history.ts';
 import ScoreHistoryChart from './ScoreHistoryChart.tsx';
+import PriceSparkline from './PriceSparkline.tsx';
 import { epsRevisionLines, growthBasisLabel, noRatingNote, priceBasisLine } from '../utils/analyst.ts';
 import { dataAsOfRows, stalenessNote } from '../utils/freshness.ts';
 import { daysSince, divergenceMessage, guidanceLines, isArticleScored, isNegativeGuidance } from '../utils/signals.ts';
@@ -151,7 +152,7 @@ export default function StockDetail({ ticker, onClose }: Props) {
                 </span>
               </div>
               <div className="sparkline-chart">
-                <Sparkline closes={trend.closes} isFalling={trend.isFalling} />
+                <PriceSparkline bars={priceBars} isFalling={trend.isFalling} />
               </div>
               {trend.isFalling && (
                 <div className="falling-warning">
@@ -301,39 +302,6 @@ export default function StockDetail({ ticker, onClose }: Props) {
         <small>Last updated: {stock.last_updated ? new Date(stock.last_updated).toLocaleString() : '—'}</small>
       </div>
     </div>
-  );
-}
-
-function Sparkline({ closes, isFalling }: { closes: number[]; isFalling: boolean }) {
-  if (closes.length < 2) return null;
-
-  const width = 280;
-  const height = 40;
-  const padding = 2;
-
-  const min = Math.min(...closes);
-  const max = Math.max(...closes);
-  const range = max - min || 1;
-
-  const points = closes.map((c, i) => {
-    const x = padding + (i / (closes.length - 1)) * (width - padding * 2);
-    const y = padding + (1 - (c - min) / range) * (height - padding * 2);
-    return `${x},${y}`;
-  }).join(' ');
-
-  const color = isFalling ? '#ef4444' : closes[closes.length - 1] >= closes[0] ? '#4ade80' : '#fb923c';
-
-  return (
-    <svg width={width} height={height} className="sparkline-svg">
-      <polyline
-        points={points}
-        fill="none"
-        stroke={color}
-        strokeWidth="1.5"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-    </svg>
   );
 }
 

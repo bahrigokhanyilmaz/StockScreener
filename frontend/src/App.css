@@ -1233,8 +1233,20 @@ th.sticky-col-2 {
   justify-content: center;
 }
 
+.sparkline-wrap {
+  width: 100%;
+  max-width: 280px;
+}
+.sparkline-readout {
+  height: 1.1rem;
+  font-size: 0.7rem;
+  color: #d1d5db;
+  white-space: pre;
+  text-align: center;
+}
 .sparkline-svg {
   display: block;
+  cursor: crosshair;
   width: 100%;
   max-width: 280px;
 }
