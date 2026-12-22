@@ -153,10 +153,10 @@ def test_news_written_after_the_drop_does_not_flag_it():
 @pytest.mark.unit
 def test_positive_news_during_the_drop_flags_it_with_its_dates():
     during = [_art("2026-11-21", 0.6), _art("2026-11-24", 0.5), _art("2026-11-30", -0.9)]
-    r = ps.news_price_divergence(SNDK_BARS, during)
+    r = ps.news_price_divergence([b for b in SNDK_BARS if b["d"] <= "2026-11-27"], during)
     assert r["drop_start"] == "2026-11-19" and r["trigger_date"] == "2026-11-24"
     assert r["return_3d"] == pytest.approx(-0.1743, abs=1e-4) and r["news_count"] == 2
-    assert r["sentiment"] == pytest.approx(0.55) and r["return_since"] == pytest.approx(93.87 / 77.95 - 1, abs=1e-4)
+    assert r["sentiment"] == pytest.approx(0.55) and r["return_since"] == pytest.approx(85.36 / 77.95 - 1, abs=1e-4)
 
 
 @pytest.mark.unit
@@ -194,3 +194,29 @@ def test_catalyst_outside_lookback_does_not_explain():
     # 11/30 is 3 sessions before 12/3 (inside); a downgrade 2026-11-20 is outside
     assert ps.news_price_divergence(POWL_BARS, _powl_articles()[1:], catalyst_dates=["2026-11-20"])["flag"] is True
     assert ps.news_price_divergence(POWL_BARS, _powl_articles()[1:], catalyst_dates=["2026-11-30"]) is None
+# --- INSW 2026-12-21: fell 14.0% 12/10 -> 12/15 on one "buy the dip" article, flag still lit after a 15% rebound ---
+INSW_BARS = [{"d": d, "c": c, "v": v} for d, c, v in [
+    ("2026-12-08", 109.95, 880808), ("2026-12-09", 104.77, 803456), ("2026-12-10", 104.74, 744624),
+    ("2026-12-11", 96.60, 1149875), ("2026-12-14", 92.34, 848885), ("2026-12-15", 90.07, 841968),
+    ("2026-12-16", 93.89, 728598), ("2026-12-17", 98.03, 720472), ("2026-12-18", 103.05, 2360142),
+    ("2026-12-21", 103.97, 651242)]]
+def _insw(through, days):
+    return ([b for b in INSW_BARS if b["d"] <= through], [_art(d, 0.55) for d in days])
+@pytest.mark.regression
+def test_insw_one_article_in_the_window_does_not_flag():
+    bars, arts = _insw("2026-12-15", ["2026-12-14"])
+    assert ps.news_price_divergence(bars, arts) is None
+@pytest.mark.regression
+def test_insw_recovered_price_clears_the_flag():
+    bars, arts = _insw("2026-12-15", ["2026-12-12", "2026-12-14"])
+    assert ps.news_price_divergence(bars, arts)["flag"] is True            # two articles, still down 14%
+    bars, arts = _insw("2026-12-21", ["2026-12-12", "2026-12-14"])
+    assert ps.news_price_divergence(bars, arts) is None                    # 103.97 vs 104.74 start: recovered
+@pytest.mark.unit
+@pytest.mark.parametrize("last,flagged", [(97.9, True), (98.1, False)])
+def test_recovery_tolerance_boundary(last, flagged):
+    """Window 12-01 -> 12-04 falls 12%; the latest close is then 97.9 (2.1% below the start: still down) or 98.1 (within 2%)."""
+    days = ["2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04", "2026-12-07"]
+    bars = [{"d": d, "c": c, "v": 1000} for d, c in zip(days, [100, 100, 100, 88, last])]
+    arts = [_art("2026-12-02", 0.6), _art("2026-12-03", 0.6)]
+    assert bool(ps.news_price_divergence(bars, arts)) is flagged

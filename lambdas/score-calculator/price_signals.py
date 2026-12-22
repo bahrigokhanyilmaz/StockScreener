@@ -10,6 +10,10 @@ drop period there is no flag. Prices come from the stored FINAL daily bars only.
 Bars are ascending dicts: {"d": "YYYY-MM-DD", "c": close, "v": volume, ...}.
 Returns are fractions (-0.307 = -30.7%).
 
+The flag also needs at least MIN_DROP_ARTICLES counted articles in the window (INSW 2026-12-21: one Zacks
+"buy the dip" piece was the only article) and is off once the latest close is back within RECOVERY_TOLERANCE of
+the window's starting close (INSW was up 15.4% from the low and near its starting close, flag still lit).
+
 A drop is EXPLAINED, and not flagged, when a negative catalyst (analyst downgrade, price-target cut, or a
 counted article with sentiment <= CATALYST_SENTIMENT) is dated from CATALYST_LOOKBACK sessions before the
 window's starting close through its last close: news precedes the price reaction (POWL: JPMorgan downgrade
@@ -21,6 +25,8 @@ SENTIMENT_MIN = 0.3          # sentiment of the drop-period articles must be abo
 STRONG_RETURN_3D = -0.10     # 3-session return at or below this: strong tier
 MILD_RETURN_3D = -0.07       # at or below this AND volume_ratio >= MILD_VOLUME_RATIO: mild tier
 MILD_VOLUME_RATIO = 2.0
+MIN_DROP_ARTICLES = 2        # counted articles in the window; one story is too thin to call the news positive
+RECOVERY_TOLERANCE = 0.02    # latest close within 2% of (or above) the window's starting close: recovered, no flag
 CATALYST_SENTIMENT = -0.3    # a counted article at or below this explains a drop
 CATALYST_LOOKBACK = 3        # sessions before the window's starting close in which a catalyst still counts
 LOOKBACK = 5                 # rolling 3-session windows examined, newest first
@@ -103,7 +109,9 @@ def news_price_divergence(bars: list, articles: list, lookback: int = LOOKBACK, 
         else:
             continue
         sentiment, count = drop_period_sentiment(articles, bars[i - 3]["d"], bars[i]["d"])
-        if sentiment is None or sentiment <= SENTIMENT_MIN:
+        if sentiment is None or sentiment <= SENTIMENT_MIN or count < MIN_DROP_ARTICLES:
+            continue
+        if bars[-1]["c"] >= bars[i - 3]["c"] * (1 - RECOVERY_TOLERANCE):
             continue
         if has_negative_catalyst(articles, catalyst_dates, bars[max(0, i - 3 - CATALYST_LOOKBACK)]["d"], bars[i]["d"]):
             continue
