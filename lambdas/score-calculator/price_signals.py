@@ -10,9 +10,10 @@ drop period there is no flag. Prices come from the stored FINAL daily bars only.
 Bars are ascending dicts: {"d": "YYYY-MM-DD", "c": close, "v": volume, ...}.
 Returns are fractions (-0.307 = -30.7%).
 
-The flag also needs at least MIN_DROP_ARTICLES counted articles in the window (INSW 2026-12-21: one Zacks
-"buy the dip" piece was the only article) and is off once the latest close is back within RECOVERY_TOLERANCE of
-the window's starting close (INSW was up 15.4% from the low and near its starting close, flag still lit).
+The flag also needs enough confident evidence: the counted articles in the window must have confidences adding
+up to MIN_DROP_CONFIDENCE (INSW 2026-12-21: one Zacks "buy the dip" piece, confidence 0.45, was the only article;
+HLIO's one earnings article, confidence 0.75, is real evidence). The flag is off when the latest close is back
+within RECOVERY_TOLERANCE of the window's starting close, and (INSW was up 15.4% from the low and near its starting close, flag still lit).
 
 A drop is EXPLAINED, and not flagged, when a negative catalyst (analyst downgrade, price-target cut, or a
 counted article with sentiment <= CATALYST_SENTIMENT) is dated from CATALYST_LOOKBACK sessions before the
@@ -25,7 +26,7 @@ SENTIMENT_MIN = 0.3          # sentiment of the drop-period articles must be abo
 STRONG_RETURN_3D = -0.10     # 3-session return at or below this: strong tier
 MILD_RETURN_3D = -0.07       # at or below this AND volume_ratio >= MILD_VOLUME_RATIO: mild tier
 MILD_VOLUME_RATIO = 2.0
-MIN_DROP_ARTICLES = 2        # counted articles in the window; one story is too thin to call the news positive
+MIN_DROP_CONFIDENCE = 0.6    # summed confidence of the window's counted articles: one weak article (0.45) is too thin
 RECOVERY_TOLERANCE = 0.02    # latest close within 2% of (or above) the window's starting close: recovered, no flag
 CATALYST_SENTIMENT = -0.3    # a counted article at or below this explains a drop
 CATALYST_LOOKBACK = 3        # sessions before the window's starting close in which a catalyst still counts
@@ -55,8 +56,8 @@ def _day(article) -> str:
 
 
 def drop_period_sentiment(articles: list, start: str, end: str):
-    """(confidence-weighted sentiment, article count) of the counted articles published from `start`
-    to `end` (dates, inclusive), or (None, 0) when there is none. Counted = relevant, dated, not a
+    """(confidence-weighted sentiment, article count, summed confidence) of the counted articles published
+    from `start` to `end` (dates, inclusive), or (None, 0, 0.0) when there is none. Counted = relevant, dated, not a
     duplicate (Step 6 sets analysis["counted"]) and not an analyst note."""
     total = weight = 0.0
     count = 0
@@ -71,7 +72,7 @@ def drop_period_sentiment(articles: list, start: str, end: str):
         total += s * c
         weight += c
         count += 1
-    return (round(total / weight, 3), count) if weight else (None, 0)
+    return (round(total / weight, 3), count, round(weight, 3)) if weight else (None, 0, 0.0)
 
 
 def has_negative_catalyst(articles: list, catalyst_dates, start: str, end: str) -> bool:
@@ -108,8 +109,8 @@ def news_price_divergence(bars: list, articles: list, lookback: int = LOOKBACK, 
             tier = "mild"
         else:
             continue
-        sentiment, count = drop_period_sentiment(articles, bars[i - 3]["d"], bars[i]["d"])
-        if sentiment is None or sentiment <= SENTIMENT_MIN or count < MIN_DROP_ARTICLES:
+        sentiment, count, evidence = drop_period_sentiment(articles, bars[i - 3]["d"], bars[i]["d"])
+        if sentiment is None or sentiment <= SENTIMENT_MIN or evidence < MIN_DROP_CONFIDENCE:
             continue
         if bars[-1]["c"] >= bars[i - 3]["c"] * (1 - RECOVERY_TOLERANCE):
             continue

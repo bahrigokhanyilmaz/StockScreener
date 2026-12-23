@@ -203,13 +203,27 @@ INSW_BARS = [{"d": d, "c": c, "v": v} for d, c, v in [
 def _insw(through, days):
     return ([b for b in INSW_BARS if b["d"] <= through], [_art(d, 0.55) for d in days])
 @pytest.mark.regression
-def test_insw_one_article_in_the_window_does_not_flag():
+def test_insw_one_weak_article_in_the_window_does_not_flag():
+    """The Zacks piece had confidence 0.45: under MIN_DROP_CONFIDENCE (0.6)."""
     bars, arts = _insw("2026-12-15", ["2026-12-14"])
+    arts[0]["analysis"]["confidence"] = 0.45
     assert ps.news_price_divergence(bars, arts) is None
+@pytest.mark.regression
+def test_one_confident_article_still_flags_hlio_style():
+    """HLIO 2026-11-05: one earnings article (confidence 0.75) in the window is real evidence."""
+    bars, arts = _insw("2026-12-15", ["2026-12-14"])
+    arts[0]["analysis"]["confidence"] = 0.75
+    assert ps.news_price_divergence(bars, arts)["flag"] is True
+@pytest.mark.unit
+def test_two_weak_articles_add_up_to_enough_evidence():
+    bars, arts = _insw("2026-12-15", ["2026-12-12", "2026-12-14"])
+    for a in arts:
+        a["analysis"]["confidence"] = 0.45
+    assert ps.news_price_divergence(bars, arts)["flag"] is True
 @pytest.mark.regression
 def test_insw_recovered_price_clears_the_flag():
     bars, arts = _insw("2026-12-15", ["2026-12-12", "2026-12-14"])
-    assert ps.news_price_divergence(bars, arts)["flag"] is True            # two articles, still down 14%
+    assert ps.news_price_divergence(bars, arts)["flag"] is True            # confident enough, still down 14%
     bars, arts = _insw("2026-12-21", ["2026-12-12", "2026-12-14"])
     assert ps.news_price_divergence(bars, arts) is None                    # 103.97 vs 104.74 start: recovered
 @pytest.mark.unit
