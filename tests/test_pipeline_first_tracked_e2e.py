@@ -111,7 +111,7 @@ def test_first_tracked_self_heals_from_score_history(dynamodb_table, monkeypatch
 
 @pytest.mark.regression
 def test_mark_first_tracked_grace_start_survive_with_estimates_payload(dynamodb_table, monkeypatch):
-    """The new estimates/price_as_of payload must not disturb TRACKING preservation."""
+    """The new estimates/price_as_of payload must not disturb TRACKING preservation (marked stock, failing the screen)."""
     import boto3
     monkeypatch.setattr(score_calc, "dynamodb", boto3.resource("dynamodb", region_name="us-east-2"))
     dynamodb_table.put_item(Item={
@@ -130,11 +130,13 @@ def test_mark_first_tracked_grace_start_survive_with_estimates_payload(dynamodb_
     }]
     score_calc.persist_to_dynamodb(scored, "2026-11-09")
     t = dynamodb_table.get_item(Key={"PK": "STOCK#HLIO", "SK": "TRACKING"})["Item"]
-    assert (t["first_tracked"], t["grace_start"], t["mark_date"]) == ("2026-10-01", "2026-10-21", "2026-11-06")
+    # Contract change 2026-12-23: a marked stock has no removal clock (MANUAL, no grace_start) until unmarked.
+    assert (t["first_tracked"], t["mark_date"]) == ("2026-10-01", "2026-11-06")
+    assert t["tracking_status"] == "MANUAL" and "grace_start" not in t
     assert t["mark_price"] == Decimal("47.44")
     alert_checker.update_tracking_in_dynamodb(dynamodb_table, [{
-        "symbol": "HLIO", "status": "GRACE", "last_passed": "2026-10-20",
-        "first_tracked": "2026-11-09", "grace_start": "2026-10-21"}], "2026-11-09")
+        "symbol": "HLIO", "status": "MANUAL", "last_passed": "2026-10-20",
+        "first_tracked": "2026-11-09"}], "2026-11-09")
     t = dynamodb_table.get_item(Key={"PK": "STOCK#HLIO", "SK": "TRACKING"})["Item"]
     assert (t["first_tracked"], t["mark_date"]) == ("2026-10-01", "2026-11-06")
     assert t["mark_price"] == Decimal("47.44")

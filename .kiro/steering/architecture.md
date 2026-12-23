@@ -543,6 +543,7 @@ Architecture:
   - Step 5 (news-fetcher) reads GRACE stocks from DynamoDB and includes them alongside passers
   - They flow through Steps 5→6→7→8 getting fresh news, sentiment, scores, price history
   - No stock on the dashboard ever shows stale data
+- **A marked stock is never removed (2026-12-23).** A stock with a manual mark (`mark_price` on its TRACKING row, the star) supersedes the lifecycle: passing = ACTIVE, failing = MANUAL (never GRACE, no `grace_start`, no removal clock), until the user unmarks it (unmark saves the `TRACK_HIST#` record and removes the stock from the dashboard). Step 7 writes the status (`_tracking_status`), Step 8 (`check_tracking_changes`, `check_absent_from_pipeline`) never sends a marked stock to GRACE or EXPIRED, and `update_tracking_in_dynamodb` refuses to delete a stock that has a mark (portfolio positions were already protected). Before this, only portfolio positions were protected: TCMD (marked 2026-10-01, GRACE since 2026-11-23) was due for deletion on day 30 with its mark and no history record; PSIX, NICE, CRTO and NVDA were also marked and on the clock (`tests/test_marked_stock_protection.py`)
 - **After 30 days in GRACE**: stock is completely removed (LATEST, TRACKING, ARTICLES, PRICE_HISTORY all deleted)
 - Grace period: 30 days (configurable via GRACE_PERIOD_DAYS or screener-filters.json)
 

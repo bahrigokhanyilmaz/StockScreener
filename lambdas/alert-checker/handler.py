@@ -73,12 +73,16 @@ def get_previous_tracking_status(table, symbols: list[str]) -> dict[str, dict]:
                     "last_passed": item.get("last_passed", ""),
                     "first_tracked": item.get("first_tracked", ""),
                     "grace_start": item.get("grace_start", ""),
+                    "mark_price": item.get("mark_price"),
                 }
         except Exception:
             continue
     return previous
 
 
+def is_marked(record) -> bool:
+    """True when the user has marked (starred) the stock: its TRACKING row carries a mark_price."""
+    return isinstance(record, dict) and record.get("mark_price") is not None
 def check_tracking_changes(scored_stocks: list, previous_status: dict, today: str) -> tuple[list, list]:
     """
     Detect stocks that are newly passing or have dropped off the screen.
@@ -147,6 +151,14 @@ def check_tracking_changes(scored_stocks: list, previous_status: dict, today: st
                     "stale_failed": stale_failed,
                 },
             })
+            if is_marked(prev):
+                # A marked stock stays tracked until the user unmarks it: no grace period, no removal clock.
+                alerts[-1]["message"] = (f"DROPPED: {symbol}: {reason}. It is marked, so it stays tracked "
+                                         "until you unmark it.")
+                tracking_updates.append({"symbol": symbol, "status": "MANUAL",
+                                         "last_passed": prev.get("last_passed", ""),
+                                         "first_tracked": prev.get("first_tracked", today)})
+                continue
             tracking_updates.append({
                 "symbol": symbol,
                 "status": "GRACE",
@@ -156,6 +168,12 @@ def check_tracking_changes(scored_stocks: list, previous_status: dict, today: st
             })
 
         elif not passes and prev and prev["tracking_status"] == "GRACE":
+            if is_marked(prev):
+                # Marked while in GRACE: the clock stops, the stock stays.
+                tracking_updates.append({"symbol": symbol, "status": "MANUAL",
+                                         "last_passed": prev.get("last_passed", ""),
+                                         "first_tracked": prev.get("first_tracked", "")})
+                continue
             # Already in grace — check if expired. Anchor on grace_start (the day
             # it entered GRACE); fall back to last_passed, then today.
             grace_start = prev.get("grace_start") or prev.get("last_passed") or today
@@ -182,6 +200,66 @@ def check_tracking_changes(scored_stocks: list, previous_status: dict, today: st
     return alerts, tracking_updates
 
 
+def grace_days_cfg() -> int:
+    return int(os.environ.get("GRACE_PERIOD_DAYS", str(DEFAULT_GRACE_PERIOD_DAYS)))
+def check_absent_from_pipeline(table, pipeline_symbols: set, today: str, grace_days: int) -> tuple[list, list]:
+    """
+    ACTIVE stocks that did not reach Step 8 today (failed at Step 3 or earlier) go to GRACE; GRACE stocks
+    that did not reach it are checked for expiry. A marked stock is never put on the removal clock: it
+    becomes (or stays) MANUAL and raises no removal alert.
+    Returns (tracking_updates, alerts).
+    """
+    from boto3.dynamodb.conditions import Key as _Key
+    updates, alerts = [], []
+    resp = table.query(IndexName="tracking-status-index", KeyConditionExpression=_Key("tracking_status").eq("ACTIVE"))
+    missing_count = 0
+    for item in resp.get("Items", []):
+        if item.get("SK") != "TRACKING":
+            continue
+        sym = item.get("symbol", "")
+        if sym and sym not in pipeline_symbols:
+            missing_count += 1
+            if is_marked(item):
+                updates.append({"symbol": sym, "status": "MANUAL", "last_passed": item.get("last_passed", ""),
+                                "first_tracked": item.get("first_tracked", "")})
+                continue
+            updates.append({"symbol": sym, "status": "GRACE", "last_passed": item.get("last_passed", ""),
+                            "first_tracked": item.get("first_tracked", ""), "grace_start": today})
+            alerts.append({
+                "type": "dropped_off", "severity": "medium", "symbol": sym, "company_name": "",
+                "message": f"DROPPED: {sym} no longer passes filters. Moving to {grace_days}-day grace period.",
+                "data": {"previous_status": "ACTIVE", "reason": "absent_from_pipeline"},
+            })
+    if missing_count:
+        print(f"  {missing_count} ACTIVE stocks absent from pipeline")
+    resp_grace = table.query(IndexName="tracking-status-index", KeyConditionExpression=_Key("tracking_status").eq("GRACE"))
+    expired_count = 0
+    for item in resp_grace.get("Items", []):
+        if item.get("SK") != "TRACKING":
+            continue
+        sym = item.get("symbol", "")
+        if not sym or sym in pipeline_symbols:
+            continue
+        if is_marked(item):
+            updates.append({"symbol": sym, "status": "MANUAL", "last_passed": item.get("last_passed", ""),
+                            "first_tracked": item.get("first_tracked", "")})
+            continue
+        anchor = item.get("grace_start") or item.get("last_passed") or today   # grace_start, then last_passed, then today
+        try:
+            days_in_grace = (datetime.strptime(today, "%Y-%m-%d") - datetime.strptime(str(anchor), "%Y-%m-%d")).days
+        except (ValueError, TypeError):
+            continue
+        if days_in_grace >= grace_days:
+            expired_count += 1
+            updates.append({"symbol": sym, "status": "EXPIRED"})
+            alerts.append({
+                "type": "grace_expired", "severity": "low", "symbol": sym,
+                "message": f"EXPIRED: {sym} grace period ended ({days_in_grace} days). Removed from tracking.",
+                "data": {"days_in_grace": days_in_grace},
+            })
+    if expired_count:
+        print(f"  {expired_count} GRACE stocks expired -> removed")
+    return updates, alerts
 def _read_preserved_tracking_fields(table, symbol: str) -> dict:
     """
     Read persistent fields off the existing TRACKING item so they survive this
@@ -229,6 +307,11 @@ def update_tracking_in_dynamodb(table, tracking_updates: list, today: str):
             symbol = update["symbol"]
             status = update["status"]
 
+            if status == "EXPIRED" and _read_preserved_tracking_fields(table, symbol).get("mark_price") is not None:
+                # A marked stock is protected until the user unmarks it (unmark archives it).
+                status = "MANUAL"
+                update = {**update, "status": "MANUAL"}
+                print(f"    PROTECTED: {symbol} is marked: kept as MANUAL, not removed")
             if status == "EXPIRED":
                 # Check if user owns this stock — never expire portfolio positions
                 try:
@@ -275,6 +358,8 @@ def update_tracking_in_dynamodb(table, tracking_updates: list, today: str):
             # The durable stored value wins over update.get(..., today) so a partial
             # `prev` can never regress the tracking-start date to today.
             item.update(_read_preserved_tracking_fields(table, symbol))
+            if status == "MANUAL":
+                item.pop("grace_start", None)   # no removal clock for a marked stock
 
             batch.put_item(Item=item)
 
@@ -493,77 +578,11 @@ def handler(event, context):
         # (failed at Step 3 or earlier — never reached Step 8)
         pipeline_symbols = set(symbols)
         try:
-            import boto3 as _boto3
-            from boto3.dynamodb.conditions import Key as _Key
-            resp = table.query(
-                IndexName="tracking-status-index",
-                KeyConditionExpression=_Key("tracking_status").eq("ACTIVE"),
-            )
-            grace_days = int(os.environ.get("GRACE_PERIOD_DAYS", str(DEFAULT_GRACE_PERIOD_DAYS)))
-            missing_count = 0
-            for item in resp.get("Items", []):
-                if item.get("SK") != "TRACKING":
-                    continue
-                sym = item.get("symbol", "")
-                if sym and sym not in pipeline_symbols:
-                    # This ACTIVE stock didn't make it through today's pipeline — flip to GRACE
-                    missing_count += 1
-                    tracking_updates.append({
-                        "symbol": sym,
-                        "status": "GRACE",
-                        "last_passed": item.get("last_passed", ""),
-                        "first_tracked": item.get("first_tracked", ""),
-                        "grace_start": today,
-                    })
-                    tracking_alerts.append({
-                        "type": "dropped_off",
-                        "severity": "medium",
-                        "symbol": sym,
-                        "company_name": "",
-                        "message": f"DROPPED: {sym} no longer passes filters. Moving to {grace_days}-day grace period.",
-                        "data": {"previous_status": "ACTIVE", "reason": "absent_from_pipeline"},
-                    })
-            if missing_count:
-                print(f"  {missing_count} ACTIVE stocks absent from pipeline → GRACE")
-
-            # Also check GRACE stocks not in pipeline for expiry
-            resp_grace = table.query(
-                IndexName="tracking-status-index",
-                KeyConditionExpression=_Key("tracking_status").eq("GRACE"),
-            )
-            expired_count = 0
-            for item in resp_grace.get("Items", []):
-                if item.get("SK") != "TRACKING":
-                    continue
-                sym = item.get("symbol", "")
-                if sym and sym not in pipeline_symbols:
-                    # Check if grace period expired. Anchor on grace_start; fall
-                    # back to last_passed, then today.
-                    anchor = item.get("grace_start") or item.get("last_passed") or today
-                    try:
-                        last_passed_date = datetime.strptime(str(anchor), "%Y-%m-%d")
-                        today_date = datetime.strptime(today, "%Y-%m-%d")
-                        days_in_grace = (today_date - last_passed_date).days
-                        if days_in_grace >= grace_days:
-                            expired_count += 1
-                            tracking_updates.append({
-                                "symbol": sym,
-                                "status": "EXPIRED",
-                            })
-                            tracking_alerts.append({
-                                "type": "grace_expired",
-                                "severity": "low",
-                                "symbol": sym,
-                                "message": f"EXPIRED: {sym} grace period ended ({days_in_grace} days). Removed from tracking.",
-                                "data": {"days_in_grace": days_in_grace},
-                            })
-                    except (ValueError, TypeError):
-                        pass
-            if expired_count:
-                print(f"  {expired_count} GRACE stocks expired → removed")
+            absent_updates, absent_alerts = check_absent_from_pipeline(table, pipeline_symbols, today, grace_days_cfg())
+            tracking_updates.extend(absent_updates)
+            tracking_alerts.extend(absent_alerts)
         except Exception as e:
             print(f"  Warning: Could not check for missing ACTIVE stocks: {e}")
-
         # Update tracking in DynamoDB
         update_tracking_in_dynamodb(table, tracking_updates, today)
         print(f"  Tracking updates: {len(tracking_updates)}")

@@ -906,6 +906,10 @@ def negative_analyst_dates(stock: dict) -> list:
     dates += [str(c.get("date")) for c in stock.get("analyst_target_changes") or []
               if isinstance(c, dict) and isinstance(c.get("pct"), (int, float)) and c["pct"] <= -10 and c.get("date")]
     return dates
+def _tracking_status(passes, marked: bool) -> str:
+    """ACTIVE when the stock passes the screen; otherwise MANUAL for a marked stock (never removed, until the
+    user unmarks it) and GRACE (30-day removal clock) for the rest."""
+    return "ACTIVE" if passes else ("MANUAL" if marked else "GRACE")
 def attach_news_price_divergence(scored_stocks: list, table) -> None:
     """
     Set stock["news_price_divergence"] for stocks whose news published during a sharp drop
@@ -1154,7 +1158,8 @@ def persist_to_dynamodb(scored_stocks: list, today: str):
                 "first_tracked": first_tracked,
                 "last_updated": now_iso,
                 # GSI attributes for querying by tracking status
-                "tracking_status": "ACTIVE" if stock.get("passes_screen") else "GRACE",
+                "tracking_status": _tracking_status(stock.get("passes_screen"), symbol in mark_snapshots
+                                                    and mark_snapshots[symbol].get("mark_price") is not None),
             }
             batch.put_item(Item=_to_decimal(
                 {k: v for k, v in latest_item.items() if v is not None}
@@ -1204,8 +1209,10 @@ def persist_to_dynamodb(scored_stocks: list, today: str):
             #  - Failing (GRACE): preserve the existing grace_start if present; if
             #    this is the first failing run, stamp grace_start = today. NEVER
             #    overwrite with None (the old bug that made GRACE stocks immortal).
-            if passes:
-                last_passed = today
+            marked = (mark_snapshots.get(symbol) or {}).get("mark_price") is not None
+            if passes or marked:
+                # A marked stock has no removal clock: it stays tracked until the user unmarks it.
+                last_passed = today if passes else prev.get("last_passed")
                 grace_start = None
             else:
                 last_passed = prev.get("last_passed")  # keep the real last-pass date
@@ -1215,7 +1222,7 @@ def persist_to_dynamodb(scored_stocks: list, today: str):
                 "PK": f"STOCK#{symbol}",
                 "SK": "TRACKING",
                 "symbol": symbol,
-                "tracking_status": "ACTIVE" if passes else "GRACE",
+                "tracking_status": _tracking_status(passes, marked),
                 "first_tracked": first_tracked,
                 "last_passed": last_passed,
                 "grace_start": grace_start,
