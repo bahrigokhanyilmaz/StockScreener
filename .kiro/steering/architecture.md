@@ -602,6 +602,7 @@ Architecture:
 | Forward EPS growth override | Trailing negative + forward analyst growth positive = pass (matches Finviz) |
 | Interest expense multi-tag (3 tags) | InterestExpense + InterestAndDebtExpense + InterestPaidNet → ~3,400 coverage |
 | D/E override consistent at all 3 stages | Pre-screen, enrichment pre-filter, and full screen all use same rule |
+| MANUAL stocks bypass dashboard filters (2026-12) | `applyFilters` already exempted GRACE; MANUAL (starred) stocks that fail the screen were hidden by the default sliders (NICE, NVDA, TCMD). Both statuses now always render. Tracking History panel starts collapsed. Test: `filters.test.ts` |
 | GRACE stocks refreshed daily | News-fetcher reads GRACE from DynamoDB, includes in pipeline. No stale data. |
 | Grace period 30 days (was 90) | Full cleanup on expiry (LATEST + TRACKING + ARTICLES + PRICE_HISTORY deleted) |
 | Articles stored in DynamoDB | Per-article risk flags visible in UI. Replaced live TickerTick (which has no flags) |

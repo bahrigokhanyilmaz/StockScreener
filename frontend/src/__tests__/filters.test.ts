@@ -29,3 +29,14 @@ describe('growth filters with null data', () => {
     expect(applyFilters([stock({ eps_growth_yoy: null, tracking_status: 'GRACE' })], on)).toHaveLength(1);
   });
 });
+// Regression: NICE, NVDA, TCMD (MANUAL, failing the screen) were hidden on load by the default sliders.
+describe('MANUAL stocks always render', () => {
+  it('shows a MANUAL stock that breaks a default slider, with sliders and toggles active', () => {
+    const f = { ...getDefaultFilters(), toggle_eps_growth: true };
+    const row = stock({ tracking_status: 'MANUAL', price_to_fcf: 22.7, peg_ratio: 1.14, eps_growth_yoy: null });
+    expect(applyFilters([row], f)).toHaveLength(1);
+  });
+  it('still hides an ACTIVE stock that breaks the same slider', () => {
+    expect(applyFilters([stock({ price_to_fcf: 22.7 })], getDefaultFilters())).toEqual([]);
+  });
+});
