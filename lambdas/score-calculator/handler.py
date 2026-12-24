@@ -410,6 +410,27 @@ _VALUATION_INPUTS = ("eps_ttm", "eps_ntm", "fcf_per_share_fmp", "revenue_per_sha
                      "revenue_ttm_fmp")
 
 
+_PRICE_FILTERS = ("pe_ratio", "peg_ratio", "price_to_fcf")
+
+
+def build_failed_filters(stock: dict) -> list:
+    """
+    Names of the hard filters a not-passing stock fails today, for the dashboard tooltip.
+    Step 4's failures (`step4_failed_filters`) come first; the price-dependent ones (P/E, PEG,
+    P/FCF) are replaced by this run's re-check on the canonical price (`valuation_failed`)
+    when it ran, since Step 4 priced them on the screening price. A stale hard input adds
+    `stale:<element>`. A passing stock has none.
+    """
+    if stock.get("passes_screen") is True:
+        return []
+    names = list(stock.get("step4_failed_filters") or [])
+    valuation_failed = stock.get("valuation_failed")
+    if valuation_failed is not None:
+        names = [n for n in names if n not in _PRICE_FILTERS] + list(valuation_failed)
+    names += [f"stale:{e}" for e in (stock.get("stale_failed") or [])]
+    return list(dict.fromkeys(names))
+
+
 def recompute_valuation_fields(stock: dict) -> None:
     """
     Re-price the stored valuation inputs on the canonical price (newest final bar close,
@@ -1122,6 +1143,7 @@ def persist_to_dynamodb(scored_stocks: list, today: str):
                 "valuation_price": stock.get("valuation_price"),
                 "valuation_as_of": stock.get("valuation_as_of"),
                 "valuation_failed": stock.get("valuation_failed"),
+                "failed_filters": stock.get("failed_filters") or None,
                 "fcf_per_share_fmp": stock.get("fcf_per_share_fmp"),
                 "revenue_per_share_fmp": stock.get("revenue_per_share_fmp"),
                 "fcf_ttm_fmp": stock.get("fcf_ttm_fmp"),
@@ -1592,6 +1614,7 @@ def handler(event, context):
     # Calculate scores (single call site: passes_screen and valuation fields are final here)
     scored = []
     for stock in stocks:
+        stock["failed_filters"] = build_failed_filters(stock)
         symbol = stock.get("symbol", "")
         existing_ledger = existing_ledgers.get(symbol, [])
         scored.append(calculate_investability_score(stock, existing_ledger, today))

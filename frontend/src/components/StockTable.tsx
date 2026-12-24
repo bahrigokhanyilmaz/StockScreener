@@ -6,6 +6,7 @@ import { activeSignalCount } from '../utils/signals.ts';
 import SignalsCell from './SignalsCell.tsx';
 import { targetCell } from '../utils/analyst.ts';
 import { priceCell } from '../utils/freshness.ts';
+import { statusPillTitle } from '../utils/failedFilters.ts';
 
 /**
  * StockTable Component
@@ -404,7 +405,7 @@ export default function StockTable({ stocks, trends, ownedSymbols, industryAvera
                 <td>
                   <span
                     className={`status-pill ${stock.tracking_status === 'ACTIVE' ? 'status-active' : stock.tracking_status === 'GRACE' ? (stock.grace_days_left != null && stock.grace_days_left <= 5 ? 'status-grace-expiring' : 'status-grace') : ''}`}
-                    title={stock.tracking_status === 'GRACE' && stock.grace_days_left != null ? `${stock.grace_days_left} day(s) until removed` : ''}
+                    title={statusPillTitle(stock)}
                   >
                     {stock.tracking_status}
                   </span>

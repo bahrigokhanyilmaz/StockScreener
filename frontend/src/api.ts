@@ -107,6 +107,10 @@ export interface Stock {
   /** Elements the pipeline cleared at write time because they were older than their limit. */
   stale_elements?: StaleElement[] | null;
   stale_failed?: string[] | null;
+  /** Hard filters a not-passing stock fails today (Step 7); `stale:<element>` = a stale hard input. */
+  failed_filters?: string[] | null;
+  passes_screen?: boolean;
+  pe_industry_median?: number | null;
   /** Elements older than their limit today (computed by the API at read time). */
   data_staleness?: StaleElement[] | null;
   competition_source?: string | null;

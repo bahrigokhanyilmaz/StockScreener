@@ -478,6 +478,8 @@ def handler(event, context):
                     "price": float(item["price"]) if item.get("price") else None,
                     "fundamental_score": row.get("fundamental_score"),
                     "fundamental_score_as_of": row.get("fundamental_score_as_of"),
+                    "step4_failed_filters": [name for name, r in (row.get("filter_results") or {}).items()
+                                             if r.get("passes") is False],
                 })
             for status in ["GRACE", "ACTIVE", "MANUAL"]:
                 resp = table.query(
