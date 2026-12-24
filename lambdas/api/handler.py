@@ -639,29 +639,37 @@ def get_pipeline_status():
     """
     table = get_table()
 
-    active_stocks = []
-    grace_stocks = []
+    by_status = {"ACTIVE": [], "GRACE": [], "MANUAL": []}
 
-    for status, target_list in [("ACTIVE", active_stocks), ("GRACE", grace_stocks)]:
-        result = table.query(
-            IndexName="tracking-status-index",
-            KeyConditionExpression=Key("tracking_status").eq(status),
-        )
+    for status, target_list in by_status.items():
         seen = set()
-        for item in result.get("Items", []):
-            symbol = item.get("symbol", "")
-            if symbol and symbol not in seen and item.get("SK") == "LATEST":
-                seen.add(symbol)
-                target_list.append(symbol)
+        kwargs = {
+            "IndexName": "tracking-status-index",
+            "KeyConditionExpression": Key("tracking_status").eq(status),
+        }
+        while True:
+            result = table.query(**kwargs)
+            for item in result.get("Items", []):
+                symbol = item.get("symbol", "")
+                if symbol and symbol not in seen and item.get("SK") == "LATEST":
+                    seen.add(symbol)
+                    target_list.append(symbol)
+            if "LastEvaluatedKey" not in result:
+                break
+            kwargs["ExclusiveStartKey"] = result["LastEvaluatedKey"]
 
-    all_items_count = len(active_stocks) + len(grace_stocks)
+    active_stocks = by_status["ACTIVE"]
+    grace_stocks = by_status["GRACE"]
+    manual_stocks = by_status["MANUAL"]
 
     return response(200, {
         "active_count": len(active_stocks),
         "grace_count": len(grace_stocks),
-        "total_tracked": all_items_count,
+        "manual_count": len(manual_stocks),
+        "total_tracked": len(active_stocks) + len(grace_stocks) + len(manual_stocks),
         "active_stocks": active_stocks,
         "grace_stocks": grace_stocks,
+        "manual_stocks": manual_stocks,
     })
 
 

@@ -248,7 +248,7 @@ Total: about 29 minutes per run (2026-11-20 output file times: Step 1 22:04:33 U
 | DELETE | /stocks/{ticker}/track | Unmark a stock. Persists a TRACK_HIST# record with % change (mark → unmark) and returns it. A stock that is not ACTIVE and not in the portfolio is removed with all its data except TRACK_HIST# (`removed_from_dashboard`); before, its LATEST row kept it on the dashboard and the next run revived it (RAMP, 2026-12-02) |
 | GET | /track-history | All closed manual-tracking stints with their % change (newest first) |
 | GET | /industries | Industry median benchmarks (from SEC SIC data) |
-| GET | /pipeline/status | Pipeline summary (active/grace counts) |
+| GET | /pipeline/status | Pipeline summary (active/grace/manual counts; `total_tracked` is their sum; follows query pagination) |
 
 ### Frontend (React + TypeScript, Vite 8)
 
@@ -603,6 +603,7 @@ Architecture:
 | Interest expense multi-tag (3 tags) | InterestExpense + InterestAndDebtExpense + InterestPaidNet → ~3,400 coverage |
 | D/E override consistent at all 3 stages | Pre-screen, enrichment pre-filter, and full screen all use same rule |
 | MANUAL stocks bypass dashboard filters (2026-12) | `applyFilters` already exempted GRACE; MANUAL (starred) stocks that fail the screen were hidden by the default sliders (NICE, NVDA, TCMD). Both statuses now always render. Tracking History panel starts collapsed. Test: `filters.test.ts` |
+| Header pills count MANUAL (2026-12) | `/pipeline/status` summed ACTIVE + GRACE only, so "68 Tracked" hid the 5 starred stocks (73 stored). Now returns `manual_count`; `total_tracked` = all three; the UI shows a Manual pill. Test: `tests/test_api_pipeline_status.py` |
 | GRACE stocks refreshed daily | News-fetcher reads GRACE from DynamoDB, includes in pipeline. No stale data. |
 | Grace period 30 days (was 90) | Full cleanup on expiry (LATEST + TRACKING + ARTICLES + PRICE_HISTORY deleted) |
 | Articles stored in DynamoDB | Per-article risk flags visible in UI. Replaced live TickerTick (which has no flags) |

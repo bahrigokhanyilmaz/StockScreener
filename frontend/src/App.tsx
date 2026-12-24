@@ -141,6 +141,9 @@ function App() {
             <span className="status-badge grace">
               {pipelineStatus.grace_count} Grace
             </span>
+            <span className="status-badge manual">
+              {pipelineStatus.manual_count} Manual
+            </span>
             <span className="status-badge total">
               {pipelineStatus.total_tracked} Tracked
             </span>

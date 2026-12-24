@@ -181,9 +181,11 @@ export interface ScoreHistoryPoint {
 export interface PipelineStatus {
   active_count: number;
   grace_count: number;
+  manual_count: number;
   total_tracked: number;
   active_stocks: string[];
   grace_stocks: string[];
+  manual_stocks: string[];
 }
 
 async function fetchJson<T>(path: string, options?: RequestInit): Promise<T> {
