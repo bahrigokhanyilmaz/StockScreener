@@ -58,7 +58,7 @@ function groupBySymbol(records: TrackHistoryRecord[]): StockGroup[] {
 export default function TrackHistory({ refreshKey }: Props) {
   const [records, setRecords] = useState<TrackHistoryRecord[]>([]);
   const [loading, setLoading] = useState(true);
-  const [expanded, setExpanded] = useState(true);
+  const [expanded, setExpanded] = useState(false);
   const [openSymbols, setOpenSymbols] = useState<Set<string>>(new Set());
 
   useEffect(() => {
