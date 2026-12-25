@@ -50,12 +50,13 @@ export function getDefaultFilters(): FilterValues {
 
 export function applyFilters(stocks: Record<string, unknown>[], filters: FilterValues, industryAverages?: IndustryAverages): Record<string, unknown>[] {
   return stocks.filter(stock => {
-    // GRACE and MANUAL stocks always render regardless of filters. GRACE is a
-    // dropped stock winding down; MANUAL is a stock the user starred to follow,
-    // and it may fail the screen by definition.
-    if (stock['tracking_status'] === 'GRACE' || stock['tracking_status'] === 'MANUAL') return true;
+    // GRACE and MANUAL stocks fail the pipeline screen by definition (GRACE is a dropped
+    // stock winding down; MANUAL is one the user starred), so the default sliders and the
+    // toggles do not hide them. A slider the user has moved applies to every stock.
+    const exempt = stock['tracking_status'] === 'GRACE' || stock['tracking_status'] === 'MANUAL';
 
     for (const config of SLIDER_CONFIG) {
+      if (exempt && filters[config.key] === config.default) continue;
       const value = stock[config.key] as number | null | undefined;
       if (value === null || value === undefined) continue;
 
@@ -74,6 +75,8 @@ export function applyFilters(stocks: Record<string, unknown>[], filters: FilterV
       }
       if (config.type === 'min' && value < effectiveThreshold) return false;
     }
+
+    if (exempt) return true;
 
     for (const toggle of TOGGLE_CONFIG) {
       if (!filters[toggle.key]) continue;

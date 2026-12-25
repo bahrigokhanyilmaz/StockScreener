@@ -40,3 +40,17 @@ describe('MANUAL stocks always render', () => {
     expect(applyFilters([stock({ price_to_fcf: 22.7 })], getDefaultFilters())).toEqual([]);
   });
 });
+
+describe('a moved slider applies to every status', () => {
+  const moved = { ...getDefaultFilters(), est_lt_revenue_growth: 100 };
+  it('hides GRACE and MANUAL stocks below a moved slider, keeps those above it', () => {
+    const rows = ['GRACE', 'MANUAL'].flatMap(st => [
+      stock({ symbol: st + 'LOW', tracking_status: st, est_lt_revenue_growth: 0.2 }),
+      stock({ symbol: st + 'HIGH', tracking_status: st, est_lt_revenue_growth: 1.5 })]);
+    expect(applyFilters(rows, moved).map(s => s.symbol)).toEqual(['GRACEHIGH', 'MANUALHIGH']);
+  });
+  it('a moved slider does not drag in the other default sliders for GRACE and MANUAL', () => {
+    const row = stock({ tracking_status: 'MANUAL', price_to_fcf: 22.7, est_lt_revenue_growth: 1.5 });
+    expect(applyFilters([row], moved)).toHaveLength(1);
+  });
+});
